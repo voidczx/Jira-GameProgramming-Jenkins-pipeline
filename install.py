@@ -5,10 +5,8 @@ Supports:
   - Antigravity (AGY) first-class plugins:
       ~/.gemini/config/plugins/ra-task-pipeline  (Coordinator Sidecar + PreToolUse Hook + 8 Skills)
       ~/.gemini/config/plugins/feishu-bridge     (Optional AGY companion Feishu Bot remote bridge)
-  - Claude Code:
-      ~/.ra-task-pipeline/ + ~/.claude/skills/ + ~/.claude/settings.json PreToolUse Hook + optional standalone daemon
-  - Codex / Trae (or any skills-compatible agent):
-      ~/.ra-task-pipeline/ + ~/.codex/skills/ (or ~/.trae/skills/ or --skills-dir) + optional standalone daemon
+  - Codex (built-in preset) & any other skills-compatible agent (via `--agent <name> --skills-dir <dir>`):
+      ~/.ra-task-pipeline/ + ~/.codex/skills/ (or --skills-dir) + per-Agent `agent_bridges/<agent>.py` + optional standalone daemon
 
 Design guarantees:
   - Python 3 standard library only (zero third-party deps).
@@ -39,12 +37,9 @@ import urllib.parse
 REPO_ROOT = Path(__file__).resolve().parent
 SRC_PIPELINE = REPO_ROOT / "plugins" / "ra-task-pipeline"
 SRC_BRIDGE = REPO_ROOT / "plugins" / "feishu-bridge"
-ADAPTERS_DIR = REPO_ROOT / "adapters" / "claude_code"
 
 if str(SRC_PIPELINE / "scripts") not in sys.path:
     sys.path.insert(0, str(SRC_PIPELINE / "scripts"))
-if str(ADAPTERS_DIR) not in sys.path:
-    sys.path.insert(0, str(ADAPTERS_DIR))
 
 from common import (  # noqa: E402
     build_feishu_cli_cmd,
@@ -55,7 +50,6 @@ from common import (  # noqa: E402
     discover_workspace_jira_transport,
     normalize_service_homepage,
 )
-from hook_snippet import install_claude_hook, uninstall_claude_hook  # noqa: E402
 
 ALL_PIPELINE_SKILLS = (
     "ra-task-flow",
@@ -68,7 +62,8 @@ ALL_PIPELINE_SKILLS = (
     "zero-svn-delivery",
 )
 
-SUPPORTED_AGENTS = ("agy", "claude", "codex", "trae")
+SUPPORTED_AGENTS = ("agy", "codex")
+CUSTOM_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 FEISHU_CLI_REPO_URL = "https://github.com/riba2534/feishu-cli"
 FEISHU_CLI_RELEASES_URL = "https://github.com/riba2534/feishu-cli/releases"
 
@@ -384,29 +379,17 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
     agy_detected = gemini_cfg.is_dir() or bool(shutil.which("agy"))
     agy_zero_pid = discover_agy_project_id(proj_root, config_dir=gemini_cfg) if agy_detected else ""
 
-    claude_dir = home / ".claude"
-    claude_detected = claude_dir.is_dir() or bool(shutil.which("claude"))
     codex_detected = (home / ".codex").is_dir() or bool(shutil.which("codex"))
-    trae_detected = (home / ".trae").is_dir()
 
     detected_agents: List[str] = []
     if agy_detected:
         detected_agents.append("agy")
-    if claude_detected:
-        detected_agents.append("claude")
     if codex_detected:
         detected_agents.append("codex")
-    if trae_detected:
-        detected_agents.append("trae")
 
     agy_pipeline_dir = gemini_cfg / "plugins" / "ra-task-pipeline"
     agy_bridge_dir = gemini_cfg / "plugins" / "feishu-bridge"
     standalone_core_dir = home / ".ra-task-pipeline"
-
-    claude_settings_path = claude_dir / "settings.json"
-    claude_hook_installed = False
-    if claude_settings_path.is_file():
-        claude_hook_installed = "coord_hook.py" in claude_settings_path.read_text(encoding="utf-8-sig", errors="ignore")
 
     agy_pipe_cfg = _read_json_safe(agy_pipeline_dir / "config.json")
     agy_bridge_cfg = _read_json_safe(agy_bridge_dir / "sidecars" / "bridge" / "config.json")
@@ -503,9 +486,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
             "changed_files": changed[:30],
         }
 
-    claude_diff = _non_agy_agent_diff("claude", claude_dir / "skills")
     codex_diff = _non_agy_agent_diff("codex", home / ".codex" / "skills")
-    trae_diff = _non_agy_agent_diff("trae", home / ".trae" / "skills")
 
     ws_jira = discover_workspace_jira_transport(proj_root)
     ws_jenkins = discover_workspace_jenkins_url(proj_root)
@@ -567,25 +548,11 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
                 "bridge_diff": agy_bridge_diff,
                 "diff": agy_pipeline_diff,
             },
-            "claude": {
-                "detected": claude_detected,
-                "installed": claude_diff["installed"],
-                "settings_exists": claude_settings_path.is_file(),
-                "hook_installed": claude_hook_installed,
-                "standalone_core_installed": standalone_core_dir.is_dir(),
-                "diff": claude_diff,
-            },
             "codex": {
                 "detected": codex_detected,
                 "installed": codex_diff["installed"],
                 "standalone_core_installed": standalone_core_dir.is_dir(),
                 "diff": codex_diff,
-            },
-            "trae": {
-                "detected": trae_detected,
-                "installed": trae_diff["installed"],
-                "standalone_core_installed": standalone_core_dir.is_dir(),
-                "diff": trae_diff,
             },
         },
         "existing_config": {
@@ -702,9 +669,9 @@ def _adapt_markdown_paths(
     rel_posix: str = "",
 ) -> str:
     default_agy_root = r"$env:USERPROFILE\.gemini\config\plugins\ra-task-pipeline"
+    core_str = str(core_root).replace(str(Path.home()), "$env:USERPROFILE")
     if ".gemini" not in core_root.parts:
         # Point non-AGY skill docs directly to the installed standalone core directory
-        core_str = str(core_root).replace(str(Path.home()), "$env:USERPROFILE")
         text = text.replace(default_agy_root, core_str)
 
     norm_proj = project_root.rstrip("\\/")
@@ -718,24 +685,28 @@ def _adapt_markdown_paths(
         rel_low = rel_posix.replace("\\", "/").lower()
         is_named_agent = agent_name not in ("", "standalone", "default")
         bridge_rel = f"agent_bridges\\{agent_name}.py" if is_named_agent else "agent_bridges\\<agent>.py"
+        bridge_full = f"{core_str}\\{bridge_rel}"
+        contract_full = f"{core_str}\\AGENT_BRIDGE_CONTRACT.md"
         agent_flag = f" --agent {agent_name}" if is_named_agent else ""
         agent_env_tip = (
             f"（注册任务时会自动识别或可显式传 `--agent {agent_name}` / 设置 `$env:RA_AGENT_KIND = \"{agent_name}\"`，与其他本地 Agent 的桥接完全隔离）"
             if is_named_agent
-            else "（支持多 Agent 独立接入：每个 Agent 各自维护 `<core_root>\\agent_bridges\\<agent>.py`，互不覆盖）"
+            else f"（支持多 Agent 独立接入：每个 Agent 各自维护 `{core_str}\\agent_bridges\\<agent>.py`，互不覆盖）"
         )
         if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
             standalone_banner = (
                 "\n> **通用 Agent 运行与独立会话桥接说明（由 `install.py` 自动适配路径）**：\n"
                 "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
-                f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `<core_root>\\{bridge_rel}` 接入{agent_env_tip}（契约见 `AGENT_BRIDGE_CONTRACT.md`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
+                f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `{bridge_full}` 接入{agent_env_tip}（契约见 `{contract_full}`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
                 f"> - 可随时运行 `py -3 $COORD bridge-status{agent_flag}` / `bridge-test{agent_flag}` 查看或自检本机已补全的会话桥接能力。\n"
             )
             marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
             if marker in text:
                 text = text.replace(marker, marker + "\n" + standalone_banner, 1)
         elif rel_low.endswith("ra-coordinator-control/skill.md") or "sidecar://dashboard" in text:
-            coord_repl = f"- Standalone 后台守护进程通过 `py -3 $COORD daemon start|stop|status` 管理（首次 `register`/`acquire` 会自动懒拉起）；各 Agent 会话控制能力通过 `AGENT_BRIDGE_CONTRACT.md` 与专属 `<core_root>\\{bridge_rel}` 独立按需自补全，运行 `py -3 $COORD bridge-status{agent_flag}` 查看。"
+            text = text.replace("安装目录下的 `AGENT_BRIDGE_CONTRACT.md`", f"`{contract_full}`")
+            text = text.replace("`agent_bridges/<agent>.py`", f"`{bridge_full}`")
+            coord_repl = f"- Standalone 后台守护进程通过 `py -3 $COORD daemon start|stop|status` 管理（首次 `register`/`acquire` 会自动懒拉起）；各 Agent 会话控制能力通过 `{contract_full}` 与专属 `{bridge_full}` 独立按需自补全，运行 `py -3 $COORD bridge-status{agent_flag}` 查看。"
             text = re.sub(
                 r"- Never hand-edit [^\n]*sidecar://dashboard[^\n]*",
                 lambda _m: coord_repl,
@@ -871,7 +842,7 @@ def _sync_tree(
     return count
 
 
-def _resolve_target_agents(agent_arg: str, probe: Dict[str, Any]) -> List[str]:
+def _resolve_target_agents(agent_arg: str, probe: Dict[str, Any], *, has_skills_dir: bool = False) -> List[str]:
     raw = (agent_arg or "auto").strip().lower()
     if raw == "auto":
         detected = list(probe["agents"]["detected"])
@@ -882,7 +853,14 @@ def _resolve_target_agents(agent_arg: str, probe: Dict[str, Any]) -> List[str]:
         if p == "all":
             return list(SUPPORTED_AGENTS)
         if p not in SUPPORTED_AGENTS:
-            raise ValueError(f"Unsupported agent {p!r}; expected one of: auto, {', '.join(SUPPORTED_AGENTS)}")
+            if has_skills_dir and CUSTOM_AGENT_RE.match(p):
+                if p not in out:
+                    out.append(p)
+                continue
+            raise ValueError(
+                f"Unsupported agent preset {p!r}; built-in presets: auto, {', '.join(SUPPORTED_AGENTS)} "
+                f"(for a custom Agent, also pass --skills-dir <path>)."
+            )
         if p not in out:
             out.append(p)
     return out
@@ -920,7 +898,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     home = _resolve_home(args)
     dry_run = bool(args.dry_run)
     probe = _probe_environment(home, args.project_root or "")
-    target_agents = _resolve_target_agents(args.agent, probe)
+    target_agents = _resolve_target_agents(args.agent, probe, has_skills_dir=bool(getattr(args, "skills_dir", "").strip()))
 
     proj_root = args.project_root.strip() if args.project_root else probe["project"]["root"]
     feishu_mode = (args.feishu_mode or "").strip().lower()
@@ -1142,12 +1120,10 @@ def cmd_install(args: argparse.Namespace) -> int:
         for agent_name in non_agy:
             if args.skills_dir and len(non_agy) == 1:
                 skills_root = Path(args.skills_dir)
-            elif agent_name == "claude":
-                skills_root = home / ".claude" / "skills"
             elif agent_name == "codex":
                 skills_root = home / ".codex" / "skills"
             else:
-                skills_root = home / ".trae" / "skills"
+                raise ValueError(f"Custom agent {agent_name!r} requires --skills-dir <path>.")
 
             skills_copied = 0
             for sname in ALL_PIPELINE_SKILLS:
@@ -1162,23 +1138,13 @@ def cmd_install(args: argparse.Namespace) -> int:
                         adapt_md_project_root=proj_root,
                         agent_name=agent_name,
                     )
-            entry: Dict[str, Any] = {
-                "target": f"{agent_name}:skills",
-                "dest": str(skills_root),
-                "files_synced": skills_copied,
-            }
-
-            if agent_name == "claude" and not args.no_claude_hook:
-                settings_path = home / ".claude" / "settings.json"
-                if dry_run:
-                    entry["claude_hook"] = {"action": "dry_run", "settings_path": str(settings_path)}
-                else:
-                    entry["claude_hook"] = install_claude_hook(
-                        settings_path,
-                        py_exe,
-                        core_dst / "scripts" / "coord_hook.py",
-                    )
-            actions.append(entry)
+            actions.append(
+                {
+                    "target": f"{agent_name}:skills",
+                    "dest": str(skills_root),
+                    "files_synced": skills_copied,
+                }
+            )
 
         if args.with_standalone_daemon and not dry_run:
             r = subprocess.run(
@@ -1525,13 +1491,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 )
                 _add("jenkins_live_whoami", "PASS" if r.returncode == 0 else "FAIL", (r.stdout or r.stderr or "").strip()[:160])
 
-    # Check Claude hook if Claude detected
-    claude_settings = home / ".claude" / "settings.json"
-    if claude_settings.is_file():
-        raw_cs = claude_settings.read_text(encoding="utf-8-sig", errors="ignore")
-        if "coord_hook.py" in raw_cs:
-            _add("claude_pretooluse_hook", "PASS", f"Installed in {claude_settings}")
-
     has_fail = any(c["status"] == "FAIL" for c in checks)
     payload = {"ok": not has_fail, "checks": checks}
     if args.json:
@@ -1546,7 +1505,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_uninstall(args: argparse.Namespace) -> int:
     home = _resolve_home(args)
     probe = _probe_environment(home, "")
-    target_agents = _resolve_target_agents(args.agent, probe)
+    target_agents = _resolve_target_agents(args.agent, probe, has_skills_dir=bool(getattr(args, "skills_dir", "").strip()))
     confirm = bool(args.confirm)
     removed: List[str] = []
 
@@ -1565,11 +1524,15 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     non_agy = [a for a in target_agents if a != "agy"]
     if non_agy:
         core_dst = home / ".ra-task-pipeline"
-        remaining_non_agy = [
-            a
-            for a in ("claude", "codex", "trae")
-            if a not in non_agy and (home / f".{a}" / "skills" / "ra-task-flow").is_dir()
-        ]
+        remaining_non_agy: set[str] = set()
+        if "codex" not in non_agy and (home / ".codex" / "skills" / "ra-task-flow").is_dir():
+            remaining_non_agy.add("codex")
+        bridges_dir = core_dst / "agent_bridges"
+        if bridges_dir.is_dir():
+            for fp in bridges_dir.glob("*.py"):
+                ak = fp.stem.lower()
+                if ak not in non_agy and not ak.startswith("_"):
+                    remaining_non_agy.add(ak)
         if not remaining_non_agy and confirm and (core_dst / "scripts" / "ra_coord.py").is_file():
             subprocess.run(
                 [_console_python_exe(), str(core_dst / "scripts" / "ra_coord.py"), "daemon", "stop"],
@@ -1578,15 +1541,14 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 creationflags=_CREATE_NO_WINDOW,
             )
         for a in non_agy:
-            sroot = Path(args.skills_dir) if (args.skills_dir and len(non_agy) == 1) else (home / f".{a}" / "skills")
+            if args.skills_dir and len(non_agy) == 1:
+                sroot = Path(args.skills_dir)
+            elif a == "codex":
+                sroot = home / ".codex" / "skills"
+            else:
+                sroot = home / f".{a}" / "skills"
             for sname in ALL_PIPELINE_SKILLS:
                 _rm_dir(sroot / sname)
-            if a == "claude":
-                csettings = home / ".claude" / "settings.json"
-                if csettings.is_file():
-                    removed.append(f"hook:{csettings}")
-                    if confirm:
-                        uninstall_claude_hook(csettings)
             if remaining_non_agy:
                 br_file = core_dst / "agent_bridges" / f"{a}.py"
                 if br_file.is_file():
@@ -1661,7 +1623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for cname in ("install", "update"):
         pi = sub.add_parser(cname, help=f"{cname.capitalize()} ra-task-pipeline (and optional feishu-bridge) for target Agent(s)")
-        pi.add_argument("--agent", default="auto", help="auto | agy | claude | codex | trae | comma-separated")
+        pi.add_argument("--agent", default="auto", help="auto | agy | codex | comma-separated (or custom agent name with --skills-dir)")
         pi.add_argument("--project-root", default="", help="Path to Zero SVN checkout (default: auto-detect or C:\\Zero)")
         pi.add_argument("--engine-root", default=None, help="Optional UE engine source dir (e.g. C:\\RAEngine\\ZeroEngine) excluded from root-cause edits")
         pi.add_argument("--ue-build-config", default=None, help="Optional preferred UE C++ build configuration (default: auto-detect latest in Binaries/Win64)")
@@ -1677,8 +1639,7 @@ def build_parser() -> argparse.ArgumentParser:
         pi.add_argument("--bridge-profile", default=None, help="Dedicated feishu-cli profile for feishu-bridge WebSocket Bot")
         pi.add_argument("--owner-open-id", default="", help="Your Feishu user open_id (ou_xxx) for notifications / bridge Owner AuthZ")
         pi.add_argument("--owner-name", default="", help="Optional display name for feishu-bridge")
-        pi.add_argument("--skills-dir", default="", help="Override global skills target dir for codex/trae")
-        pi.add_argument("--no-claude-hook", action="store_true", help="Skip merging PreToolUse hook into ~/.claude/settings.json")
+        pi.add_argument("--skills-dir", default="", help="Override global skills target dir for codex or custom non-AGY agent")
         pi.add_argument("--with-standalone-daemon", action="store_true", help="Start standalone background coordinator daemon for non-AGY agents")
         pi.add_argument("--desktop-shortcut", action="store_true", help="Create Windows Desktop shortcut for the independent Coordinator Monitor")
         pi.add_argument("--jira-url", default=None, help="Optional Jira homepage URL (API/proxy transport is auto-discovered from workspace or derived as REST v2)")

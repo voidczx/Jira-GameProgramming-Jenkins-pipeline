@@ -1,6 +1,6 @@
 ---
 name: setup-ra-task-pipeline
-description: Interactive deployment runbook for installing, upgrading, or troubleshooting ProjectRA's ra-task-pipeline (and optional feishu-bridge) across Antigravity (AGY), Claude Code, Codex, and Trae.
+description: Interactive deployment runbook for installing, upgrading, or troubleshooting ProjectRA's ra-task-pipeline (and optional feishu-bridge) for Antigravity (AGY) and Codex (plus custom skills-compatible Agents).
 ---
 
 # ProjectRA 交付流水线互动装机指南（给任意 AI Agent 阅读执行）
@@ -18,7 +18,7 @@ py -3 install.py probe --json
 ```
 
 向同事简明汇报探测结果并确认 3 个选项：
-1. **目标 Agent**：从 `agents.detected` 确认要装到哪几个环境（`agy` / `claude` / `codex` / `trae`）。
+1. **目标 Agent**：从 `agents.detected` 确认要装到哪几个环境（内置预设：`agy` / `codex`；其他支持 Skills 的 Agent 可配合 `--agent <name> --skills-dir "<目录>"` 安装）。
 2. **Zero SVN 根目录**：确认 `project.root`（如 `C:\Zero`、`D:\Zero`）；若 `project.has_arv_docs == false`，提示同事先在 Zero 仓库执行 `svn update Plugins\GameFeatures\AgentRuntimeVerification\Docs`。
 3. **飞书模式（三选一，避免与同事已有 Bot 冲突）**：
    - **`none`（纯本地无飞书）**：没装 `feishu-cli` 或不想接任何飞书通知，流水线全流程照常运行；
@@ -38,26 +38,29 @@ py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode n
 # 示例 B：AGY + 飞书双向遥控（独立 Bot profile）
 py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode bridge --bridge-profile "<bot_profile>" --owner-open-id "<ou_xxx>"
 
-# 示例 C：Claude Code（自动装全球 Skills + PreToolUse 护栏 Hook + 可选独立守护进程）
-py -3 install.py install --agent claude --project-root "<ZeroRoot>" --feishu-mode notify --with-standalone-daemon
+# 示例 C：Codex（安装全局 Skills + 独立守护进程 + 专属 agent_bridges/codex.py）
+py -3 install.py install --agent codex --project-root "<ZeroRoot>" --feishu-mode notify --with-standalone-daemon
 
-# 示例 D：Codex / Trae（纯本地无飞书）
+# 示例 D：Codex 纯本地无飞书
 py -3 install.py install --agent codex --project-root "<ZeroRoot>" --feishu-mode none
+
+# 示例 E：其他任意自定义 Agent（显式指定 Skills 目录）
+py -3 install.py install --agent "<custom_name>" --skills-dir "<AgentSkillsDir>" --project-root "<ZeroRoot>" --feishu-mode notify
 ```
 
-- **后续升级**：只需 `git pull` 后运行 `py -3 install.py update --agent <...>`，**绝不会覆盖已有 `config.json`、`agent_bridges/*.py` 与个人凭据**。
+- **后续升级**：只需 `git pull` 后运行 `py -3 install.py update --agent <agy|codex>`，**绝不会覆盖已有 `config.json`、`agent_bridges/*.py` 与个人凭据**。
 
 ---
 
-## 第 2.5 步（可选，面向非 AGY Agent）：按意图契约独立自补全专属会话桥接 (`agent_bridges/<agent>.py`)
+## 第 2.5 步（可选，面向 Codex / 其他非 AGY Agent）：按意图契约独立自补全专属会话桥接 (`agent_bridges/<agent>.py`)
 
 `ra-task-pipeline` 保留完整的协调器、看门狗、保底大脑与会话归档流程（不再为非 AGY 裁剪），且**支持单机多 Agent 独立配置**——所有“看门狗 ↔ 宿主 Agent 会话”的交互均收敛在 **`%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`** 的 6 个标准「自然语言意图 → JSON 执行」接口中：
 
 - 若你是 **Antigravity (AGY)**：内置 `AgySessionBridge` 驱动直接可用，跳过本步。
-- 若你是 **Codex / Claude Code / Trae / 其他任意 Agent**：
+- 若你是 **Codex 或其他任意 Agent**：
   1. 阅读 `%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`；
   2. 自行实测当前环境下你真实具备的 CLI / 会话日志 / 归档与恢复能力（不要猜测）；
-  3. 向用户确认安全边界后，**仅编辑属于你自己的桥接文件 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<your_agent>.py`**（如 `codex.py` / `claude.py` / `trae.py`，与其他 Agent 完全隔离且升级永不覆盖；也可在 `config.json` 的 `agent_bridges` 字典指定任意语言命令），补全你能安全实现的意图并在 `CAPABILITIES` 中置为 `True`；暂不具备的保持 `False`（看门狗自动单项降级为飞书/看板提醒）；
+  3. 向用户确认安全边界后，**仅编辑属于你自己的桥接文件 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<your_agent>.py`**（如 `codex.py`，与其他 Agent 完全隔离且升级永不覆盖；也可在 `config.json` 的 `agent_bridges` 字典指定任意语言命令），补全你能安全实现的意图并在 `CAPABILITIES` 中置为 `True`；暂不具备的保持 `False`（看门狗自动单项降级为飞书/看板提醒）；
   4. 运行自检确认契约合规：
      ```powershell
      py -3 "$env:USERPROFILE\.ra-task-pipeline\scripts\ra_coord.py" bridge-status --agent <your_agent>

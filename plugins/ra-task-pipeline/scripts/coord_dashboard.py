@@ -156,7 +156,7 @@ def discover_coordinator_targets(home: Optional[Path] = None, explicit_config: s
         sa_db = Path(str(sa_cfg.get("coordinator_db_path") or (sa_root / "data" / "coordinator.sqlite")))
         _add(
             "standalone",
-            "Standalone 守护进程 (Claude / Codex / Trae)",
+            "Standalone 守护进程 (Codex / 通用 Agent)",
             sa_cfg_p if sa_cfg_p.is_file() else None,
             sa_db,
             "standalone",

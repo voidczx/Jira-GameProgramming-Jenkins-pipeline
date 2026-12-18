@@ -1,12 +1,14 @@
 ---
 name: ra-coordinator-control
 description: >-
-  Inspect and manage the local ra-task-pipeline Coordinator Sidecar (active
-  pipeline tasks, declared edit file scopes and overlaps, UE Editor/PIE leases
-  and queue, watchdog events, manual lease revocation, and fallback Manager
-  Agent retirement). Use when the user asks about RA pipeline coordinator
-  status, who holds the Editor/PIE lock, cross-task file conflicts, or Sidecar
-  diagnostics.
+  Inspect and manage the local ra-task-pipeline Coordinator Sidecar / Standalone
+  Daemon (active pipeline tasks, declared edit file scopes and overlaps, UE
+  Editor/PIE leases and queue, watchdog events, manual lease revocation,
+  fallback Manager Agent retirement) and configure or self-bootstrap the host
+  Agent's Session Bridge (AGENT_BRIDGE_CONTRACT.md / agent_bridges/<agent>.py).
+  Use when the user asks about RA pipeline coordinator status, who holds the
+  Editor/PIE lock, cross-task file conflicts, Sidecar diagnostics, or connecting
+  Codex / another AI Agent to the Coordinator's session-control bridge.
 ---
 
 # RA Task Coordinator Control (`ra-coordinator-control`)
@@ -37,6 +39,12 @@ py -3 $COORD bridge-status                         # 查看全部已注册 Agent
 py -3 $COORD bridge-status --agent "<agent_name>"  # 查看指定 Agent（如 codex / claude / agy）
 py -3 $COORD bridge-test --agent "<agent_name>" --conv-id "<session_id>"   # 只读契约自验（不触发写入）
 ```
+
+## 接入 / 自补全宿主 Agent 会话桥接（非 AGY）
+
+当用户要求“调研并接入协调器会话桥接 / 解锁唤醒、保底大脑或会话归档能力”时，严格按两步执行：
+1. **只读调研并先请用户确认**：阅读安装目录下的 `AGENT_BRIDGE_CONTRACT.md` 与当前 Agent 专属骨架 `agent_bridges/<agent>.py`；实测本机当前 Agent CLI 的 `--help` 子命令、会话 ID 环境变量与本地会话日志存储（严禁读取或回显任何 Token/Secret），逐项评估 6 个标准意图的可行性与安全边界（如 `LIVE_STEER` 与沙箱策略），汇报给用户确认后再改代码。
+2. **仅补全专属桥接并自检**：只修改当前 Agent 专属的 `agent_bridges/<agent>.py`（勿改动核心协调器或其他 Agent 的桥接文件），完成后运行上方 `bridge-status --agent <agent>` 与 `bridge-test --agent <agent> --conv-id "<session_id>"` 验证并汇报结果。
 
 ## References & Diagnostics
 

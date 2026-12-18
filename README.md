@@ -3,7 +3,7 @@
 面向 ProjectRA / Zero 研发团队的一站式 AI 交付工具链，覆盖 **Jira 需求/缺陷拉取与无损附件下载 → 飞书文档/多维表导出 → 多会话 Editor/PIE 三级租约协调与防冲突护栏 → UE PIE 自动化剧本/连续拍屏验证 → Zero SVN 生产交付（含生成桩远端新鲜度核验）→ Jenkins `RA/Editor` 零 Token 后台监护与失败归因 → Jira 去技术化流转与白名单清理**。
 
 - **Antigravity (AGY) 开箱即用**：内置 `AgySessionBridge`（本地 LS RPC），完整支持防卡死自动轻推、保底 Manager 懒拉起与自动退役、空闲自动归档会话、`PreToolUse` 硬护栏，以及可选伴生插件 **`feishu-bridge`**（手机端飞书双向遥控 `/ra` `/jira` `/coord` `/use` `/approve`）。
-- **面向任意 Agent（Claude Code / Codex / Trae / 未来工具）保持同一套完整流程 + 多 Agent 独立可自补全会话桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），不预设或裁剪任何 Agent 的能力边界；所有“看门狗 ↔ 宿主 Agent”交互统一抽象为 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 中的 6 个标准意图接口，安装时为每个非 AGY Agent 各自独立生成永不被升级覆盖的 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<agent>.py`（如 `codex.py`、`claude.py`、`trae.py`），单机多 Agent 互不覆盖、按任务 `agent_kind` 动态路由，未补全项自动单项降级为飞书/看板提醒。
+- **内置 Codex 预设 + 面向任意 Agent 的多 Agent 独立可自补全会话桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），不预设或裁剪任何 Agent 的能力边界；所有“看门狗 ↔ 宿主 Agent”交互统一抽象为 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 中的 6 个标准意图接口，安装时为每个非 AGY Agent 各自独立生成永不被升级覆盖的 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<agent>.py`（如 `codex.py`，其他 Agent 也可通过 `--skills-dir` 独立接入），单机多 Agent 互不覆盖、按任务 `agent_kind` 动态路由，未补全项自动单项降级为飞书/看板提醒。
 
 ---
 
@@ -15,7 +15,7 @@
 1. **安装 / 升级 / 卸载 / 体检向导**：双击仓库根目录的 **`install_gui.bat`**（或运行 `py -3 gui.py` / `py -3 install.py gui`）
    - 自动探测本机环境与 `Binaries\Win64\` 最新 UE 构建方式；
    - 选中 **AGY** 时动态展开可选的 `feishu-bridge` 飞书 Bot 远程控制配置（含活跃长连接冲突预警）；
-   - 选中 **Claude Code / Codex / Trae** 时自动展开 `PreToolUse` Hook、Standalone 独立守护进程与“创建桌面监控快捷方式”选项；
+   - 选中 **Codex** 时自动展开 Standalone 独立守护进程、专属 `agent_bridges\codex.py` 桥接骨架与“创建桌面监控快捷方式”选项；
    - 内置 **环境体检 (Doctor)** 页签（支持 `--live` 实测在线鉴权）与安全卸载区域。
 2. **独立看门狗 / 协调器实时监控面板**（装完后脱离本仓库独立使用）：
    - **安装目录快捷入口**：
@@ -27,7 +27,7 @@
 3. **一键终端体检**：双击仓库根目录 **`doctor.bat`** 即可直接执行在线体检。
 
 ### 方式 2：交给你的 AI Agent 自动引导安装
-把本仓库路径发给你的 Antigravity / Claude Code / Codex / Trae，直接说：
+把本仓库路径发给你的 Antigravity 或 Codex（或任意支持 Skills 的 Agent），直接说：
 > “请阅读 `BOOTSTRAP_SKILL.md`，帮我探测本机环境并安装配置 ProjectRA 研发流水线。”
 
 ### 方式 3：命令行一键安装
@@ -46,8 +46,8 @@ py -3 install.py install --agent agy --feishu-mode bridge --bridge-profile "agy-
 # AGY 或非 AGY 纯本地无飞书模式
 py -3 install.py install --agent auto --feishu-mode none
 
-# Claude Code（安装全局 Skills + PreToolUse Hook + 可选 standalone 守护进程）
-py -3 install.py install --agent claude --feishu-mode notify --with-standalone-daemon
+# Codex（安装全局 Skills + 专属 agent_bridges/codex.py + 可选 standalone 守护进程）
+py -3 install.py install --agent codex --feishu-mode notify --with-standalone-daemon
 
 # 3. 体检核验（加 --live 顺带实测 Jira/Jenkins whoami）
 py -3 install.py doctor --live
@@ -56,7 +56,7 @@ py -3 install.py doctor --live
 ### 日常升级
 ```powershell
 git pull
-py -3 install.py update --agent agy    # 或 claude / codex / trae；保留所有本机 config.json 与凭据
+py -3 install.py update --agent agy    # 或 codex；保留所有本机 config.json、agent_bridges/*.py 与凭据
 ```
 
 ---
@@ -72,7 +72,6 @@ py -3 install.py update --agent agy    # 或 claude / codex / trae；保留所�
 | `BOOTSTRAP_SKILL.md` | 给任意 AI Agent 阅读的 4 步互动装机引导 Skill |
 | `plugins/ra-task-pipeline/` | 核心交付流水线插件（8 个渐进式披露 Skills + `scripts/` 含独立看板 `coord_dashboard.py` + `coordinator` Sidecar/Standalone Daemon + `PreToolUse` Hook） |
 | `plugins/feishu-bridge/` | AGY 可选伴生插件：飞书 Bot 双向远程遥控与实时回复转发 |
-| `adapters/claude_code/` | Claude Code `~/.claude/settings.json` `PreToolUse` Hook 幂等合并/卸载器 |
 
 ---
 

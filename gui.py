@@ -239,8 +239,6 @@ def build_install_argv_from_payload(payload: Dict[str, Any], *, home: Optional[P
     skills_dir = str(payload.get("skills_dir") or "").strip()
     if skills_dir and len(non_agy) == 1:
         argv.extend(["--skills-dir", skills_dir])
-    if "claude" in non_agy and payload.get("claude_hook") is False:
-        argv.append("--no-claude-hook")
     if non_agy and payload.get("start_standalone_daemon"):
         argv.append("--with-standalone-daemon")
     if payload.get("desktop_shortcut"):
@@ -447,36 +445,24 @@ GUI_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <div class="card">
       <h2>2. 选择目标 AI Agent（可多选，下方选项与卸载目标实时联动）</h2>
-      <div class="grid-4" id="agent-cards">
+      <div class="grid-2" id="agent-cards">
         <div class="choice-card agent-card" data-agent="agy">
           <div class="choice-head"><span class="choice-title"><span class="sel-mark box">✓</span><span>Antigravity (AGY)</span></span><span class="badge-group" id="badge-agy"><span class="pill muted-pill">探测中</span></span></div>
           <div class="muted">原生 Coordinator Sidecar、保底大脑、PreToolUse Hook，支持开启飞书 Bot 双向遥控</div>
         </div>
-        <div class="choice-card agent-card" data-agent="claude">
-          <div class="choice-head"><span class="choice-title"><span class="sel-mark box">✓</span><span>Claude Code</span></span><span class="badge-group" id="badge-claude"><span class="pill muted-pill">探测中</span></span></div>
-          <div class="muted">全局 Skills (<code>~/.claude/skills</code>) + <code>PreToolUse</code> Hook + 独立 Standalone 看门狗</div>
-        </div>
         <div class="choice-card agent-card" data-agent="codex">
           <div class="choice-head"><span class="choice-title"><span class="sel-mark box">✓</span><span>Codex</span></span><span class="badge-group" id="badge-codex"><span class="pill muted-pill">探测中</span></span></div>
-          <div class="muted">全局 Skills (<code>~/.codex/skills</code>) + 共享核心 CLI + 独立 Standalone 看门狗</div>
-        </div>
-        <div class="choice-card agent-card" data-agent="trae">
-          <div class="choice-head"><span class="choice-title"><span class="sel-mark box">✓</span><span>Trae</span></span><span class="badge-group" id="badge-trae"><span class="pill muted-pill">探测中</span></span></div>
-          <div class="muted">全局 Skills (<code>~/.trae/skills</code>) + 共享核心 CLI + 独立 Standalone 看门狗</div>
+          <div class="muted">全局 Skills (<code>~/.codex/skills</code>) + 专属 <code>agent_bridges/codex.py</code> + 独立 Standalone 看门狗</div>
         </div>
       </div>
 
-      <!-- Non-AGY Standalone Daemon & Hook Section (coupled to claude/codex/trae selection) -->
+      <!-- Non-AGY Standalone Daemon & Skills Section (coupled to codex selection) -->
       <div id="sec-non-agy" class="subcard hidden">
-        <h3>🛡️ 非 AGY 专属配置：独立看门狗守护进程 &amp; 全局 Skills</h3>
-        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，在 <code>%USERPROFILE%\.ra-task-pipeline\agent_bridges\</code> 为每个选中的非 AGY Agent 独立生成永不被升级覆盖的 <code>&lt;agent&gt;.py</code> 会话桥接骨架（如 <code>claude.py</code>、<code>codex.py</code>、<code>trae.py</code>，互不覆盖，按 <code>AGENT_BRIDGE_CONTRACT.md</code> 各自补全能力）以及 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。</div>
+        <h3>🛡️ Codex / 通用 Agent 专属配置：独立看门狗守护进程 &amp; 全局 Skills</h3>
+        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，在 <code>%USERPROFILE%\.ra-task-pipeline\agent_bridges\</code> 独立生成永不被升级覆盖的 <code>codex.py</code> 会话桥接骨架（供 Codex 按 <code>AGENT_BRIDGE_CONTRACT.md</code> 自行补全能力）以及 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。其他支持 Skills 的 Agent 也可通过 CLI <code>--agent &lt;name&gt; --skills-dir &lt;dir&gt;</code> 独立接入。</div>
         <div class="grid-2">
           <div>
-            <label class="check" id="wrap-claude-hook">
-              <input type="checkbox" id="chk-claude-hook" checked />
-              <span id="lbl-claude-hook">自动合入 <code>~/.claude/settings.json</code> 的 <code>PreToolUse</code> 硬护栏 Hook</span>
-            </label>
-            <label class="check" style="margin-top:8px;">
+            <label class="check" style="margin-top:4px;">
               <input type="checkbox" id="chk-start-daemon" checked />
               <span>安装完成后立即启动 <strong>Standalone 独立看门狗守护进程</strong></span>
             </label>
@@ -484,7 +470,7 @@ GUI_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <label class="field">
             <span>自定义全局 Skills 目录（选填）</span>
             <div class="input-row">
-              <input type="text" id="inp-skills-dir" placeholder="留空使用默认全局目录" />
+              <input type="text" id="inp-skills-dir" placeholder="留空使用默认 ~/.codex/skills" />
               <button id="btn-pick-skills-dir" class="btn-sm" type="button">📂 选择目录</button>
             </div>
             <span id="hint-skills-dir" class="field-hint muted"></span>
@@ -829,9 +815,7 @@ function renderAllCoupledUI() {
   const hasAgy = selectedAgents.has("agy");
   const nonAgy = agentsArr.filter(a => a !== "agy");
   const hasNonAgy = nonAgy.length > 0;
-  const hasClaude = selectedAgents.has("claude");
   const agyInfo = (p.agents && p.agents.agy) || {};
-  const claudeInfo = (p.agents && p.agents.claude) || {};
   const feishuInfo = p.feishu || {};
   const exCfg = getActiveExistingConfig();
 
@@ -840,14 +824,8 @@ function renderAllCoupledUI() {
     c.classList.toggle("selected", selectedAgents.has(c.dataset.agent));
   });
 
-  // 2. Non-AGY subcard + Claude Hook + Skills Dir coupling
+  // 2. Non-AGY subcard + Skills Dir coupling
   document.getElementById("sec-non-agy").classList.toggle("hidden", !hasNonAgy);
-  document.getElementById("wrap-claude-hook").style.display = hasClaude ? "flex" : "none";
-  if (hasClaude) {
-    document.getElementById("lbl-claude-hook").innerHTML = claudeInfo.hook_installed
-      ? '保留/刷新 <code>~/.claude/settings.json</code> 的 <code>PreToolUse</code> 硬护栏 Hook（当前已安装）'
-      : '自动合入 <code>~/.claude/settings.json</code> 的 <code>PreToolUse</code> 硬护栏 Hook（保留已有配置）';
-  }
   const skillsInp = document.getElementById("inp-skills-dir");
   const skillsPickBtn = document.getElementById("btn-pick-skills-dir");
   const skillsHint = document.getElementById("hint-skills-dir");
@@ -855,13 +833,13 @@ function renderAllCoupledUI() {
     skillsInp.disabled = false;
     skillsPickBtn.disabled = false;
     skillsInp.placeholder = `留空使用默认 ~/.${nonAgy[0]}/skills（绝不污染 Zero SVN）`;
-    skillsHint.textContent = `当前仅选定 ${nonAgy[0]}，可点击「选择目录」覆盖其全局 Skills 目录。`;
+    skillsHint.textContent = `当前选定 ${nonAgy[0]}，可点击「选择目录」覆盖其全局 Skills 目录。`;
     skillsHint.className = "field-hint muted";
   } else if (nonAgy.length > 1) {
     skillsInp.disabled = true;
     skillsPickBtn.disabled = true;
     skillsInp.placeholder = "多选非 AGY Agent 时已禁用（各自使用默认目录）";
-    skillsHint.textContent = `同时选中 ${nonAgy.join(" / ")} 时，安装器会自动分别写入各自默认全局目录（~/.claude/skills 等）。`;
+    skillsHint.textContent = `同时选中 ${nonAgy.join(" / ")} 时，安装器会自动分别写入各自默认全局目录。`;
     skillsHint.className = "field-hint warn";
   }
 
@@ -1126,7 +1104,6 @@ function renderAllCoupledUI() {
   planLines.push(`工程与构建：<code>${esc(document.getElementById("inp-project-root").value.trim() || projInfo.root || "C:\\Zero")}</code> · UE 构建 <code>${esc(effBuild)}</code>`);
   planLines.push(`外部服务：Jira ${jiraWillReady ? '<span style="color:#86efac">已就绪</span>' : '<span style="color:#fde68a">未配置(可稍后补填)</span>'} · Jenkins ${jkWillReady ? '<span style="color:#86efac">已就绪</span>' : '<span style="color:#fde68a">未配置(可稍后补填)</span>'}`);
   const extras = [];
-  if (hasClaude) extras.push(document.getElementById("chk-claude-hook").checked ? "合并 Claude PreToolUse Hook" : "跳过 Claude Hook");
   if (hasNonAgy) extras.push(document.getElementById("chk-start-daemon").checked ? "立即启动 Standalone 看门狗" : "不自动拉起守护进程");
   if (document.getElementById("chk-desktop-shortcut").checked) extras.push("创建桌面监控快捷方式");
   if (extras.length) planLines.push(`附加动作：${extras.join(" · ")}`);
@@ -1209,7 +1186,6 @@ document.querySelectorAll(".feishu-card").forEach(c => {
 document.getElementById("chk-pie-gate").onchange = () => { dirtyFields.add("require_pie_visual_evidence"); renderAllCoupledUI(); };
 document.getElementById("chk-nontech-jira").onchange = () => { dirtyFields.add("jira_non_technical_comment_policy"); renderAllCoupledUI(); };
 document.getElementById("chk-desktop-shortcut").onchange = () => { desktopShortcutUserTouched = true; renderAllCoupledUI(); };
-document.getElementById("chk-claude-hook").onchange = renderAllCoupledUI;
 document.getElementById("chk-start-daemon").onchange = renderAllCoupledUI;
 document.getElementById("chk-force-bridge").onchange = renderAllCoupledUI;
 document.getElementById("chk-un-bridge").onchange = renderAllCoupledUI;
@@ -1255,7 +1231,7 @@ function renderProbeBadges(p) {
   pills.push(`<span class="pill ${p.feishu.installed?'ok':'warn'}">feishu-cli ${p.feishu.installed?'已安装':'未安装'}</span>`);
   document.getElementById("probe-pills").innerHTML = pills.join("");
 
-  ["agy", "claude", "codex", "trae"].forEach(a => {
+  ["agy", "codex"].forEach(a => {
     const info = (p.agents && p.agents[a]) || {};
     const d = info.diff || {};
     const wrap = document.getElementById("badge-" + a);
@@ -1279,7 +1255,6 @@ function renderProbeBadges(p) {
         parts.push(`<span class="pill ok">+ Bridge 最新</span>`);
       }
     }
-    if (a === "claude" && info.hook_installed) parts.push(`<span class="pill ok">+ Hook</span>`);
     wrap.innerHTML = parts.join("");
   });
 
@@ -1288,7 +1263,7 @@ function renderProbeBadges(p) {
 }
 
 function hydrateInitialFormFromProbe(p) {
-  const installed = ["agy", "claude", "codex", "trae"].filter(a => p.agents[a] && p.agents[a].installed);
+  const installed = ["agy", "codex"].filter(a => p.agents[a] && p.agents[a].installed);
   if (installed.length) {
     installed.forEach(a => selectedAgents.add(a));
   } else if (p.agents.agy && p.agents.agy.detected) {
@@ -1373,7 +1348,6 @@ function collectInstallPayload(dryRun) {
     feishu_mode: feishuMode,
     enable_bridge: feishuMode === "bridge",
     force_bridge: feishuMode === "bridge" && document.getElementById("chk-force-bridge").checked,
-    claude_hook: document.getElementById("chk-claude-hook").checked,
     start_standalone_daemon: document.getElementById("chk-start-daemon").checked,
     desktop_shortcut: document.getElementById("chk-desktop-shortcut").checked,
     skills_dir: nonAgy.length === 1 ? document.getElementById("inp-skills-dir").value.trim() : "",
