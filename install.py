@@ -72,10 +72,9 @@ SUPPORTED_AGENTS = ("agy", "claude", "codex", "trae")
 FEISHU_CLI_REPO_URL = "https://github.com/riba2534/feishu-cli"
 FEISHU_CLI_RELEASES_URL = "https://github.com/riba2534/feishu-cli/releases"
 
-# AGY-only skill references omitted when installing for non-AGY agents (Claude Code / Codex / Trae)
-NON_AGY_EXCLUDED_SKILL_RELPATHS = {
-    "references/manager-agent-runbook.md",
-}
+# Unified workflow across all Agents: do NOT strip manager-agent-runbook.md or archive-session;
+# non-AGY agents unlock those capabilities dynamically by implementing <core_root>/agent_bridge.py.
+NON_AGY_EXCLUDED_SKILL_RELPATHS: set[str] = set()
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 DESKTOP_MONITOR_SHORTCUT_NAME = "RA Coordinator Monitor.lnk"
@@ -444,7 +443,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
     agy_pipeline_diff = _compute_sync_diff(
         SRC_PIPELINE,
         agy_pipeline_dir,
-        exclude_rel={"config.json", "sidecars/coordinator/sidecar.json"},
+        exclude_rel={"config.json", "agent_bridge.py", "sidecars/coordinator/sidecar.json"},
         adapt_md_core_root=agy_pipeline_dir,
         adapt_md_project_root=agy_eff_proj,
         agent_name="agy",
@@ -464,10 +463,10 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
         standalone_core_dir,
         exclude_rel={
             "config.json",
+            "agent_bridge.py",
             "hooks.json",
             "plugin.json",
             "sidecars/coordinator/sidecar.json",
-            "skills/ra-task-flow/references/manager-agent-runbook.md",
         },
         adapt_md_core_root=standalone_core_dir,
         adapt_md_project_root=sa_eff_proj,
@@ -714,38 +713,23 @@ def _adapt_markdown_paths(
         text = text.replace("file:///C:/Zero/", f"file:///{proj_fwd}/")
         text = text.replace(r"C:\Zero", norm_proj)
 
-    # Strip / adapt AGY-only Sidecar, Fallback Manager Agent, schedule & archive-session guidance for non-AGY agents
+    # Keep unified full workflow for all Agents; inject Agent Session Bridge self-bootstrap guidance for non-AGY installs
     if agent_name != "agy":
         rel_low = rel_posix.replace("\\", "/").lower()
-        if rel_low.endswith("ra-task-flow/skill.md") or rel_low == "skill.md" and "manager-agent-runbook.md" in text:
-            # Remove the AGY-only Manager Agent row from the routing table
-            lines = [
-                ln for ln in text.splitlines()
-                if "manager-agent-runbook.md" not in ln
-            ]
-            text = "\n".join(lines) + "\n"
+        if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
             standalone_banner = (
-                "\n> **Standalone / 非 AGY 运行说明（由 `install.py` 按当前 Agent 自动适配）**：\n"
-                "> - 协调器运行于 `standalone` 轻量后台模式（首次 `ra_coord.py register/acquire` 自动懒拉起，也可用 `py -3 $COORD daemon start|status|stop` 手动管理），提供 Editor 巡检、过期租约回收与冲突告警；\n"
-                "> - 本环境不包含 AGY 专属的 **保底 Manager Agent**、**AGY `schedule` 定时器工具**与 **AGY `archive-session` 会话归档 RPC**——排队或冲突通过 `ra_coord.py board` 查看，收尾清理后直接汇报总结即可。\n"
+                "\n> **通用 Agent 运行与会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
+                "> - 看门狗与宿主 Agent 的所有会话交互（唤醒/轻推/拉起保底大脑/归档/日志巡检）通过本地 `<core_root>/agent_bridge.py` 桥接（契约见 `AGENT_BRIDGE_CONTRACT.md`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
+                "> - 可随时运行 `py -3 $COORD bridge-status` / `bridge-test` 查看或自检本机已补全的会话桥接能力。\n"
             )
             marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
             if marker in text:
                 text = text.replace(marker, marker + "\n" + standalone_banner, 1)
         elif rel_low.endswith("ra-coordinator-control/skill.md") or "sidecar://dashboard" in text:
             text = re.sub(
-                r"py -3 \$COORD archive-session.*\n",
-                "",
-                text,
-            )
-            text = re.sub(
-                r"py -3 \$DAEMON --retire-manager.*\n",
-                "py -3 $COORD daemon status         # 查看独立后台守护进程状态（start / stop / status）\n",
-                text,
-            )
-            text = re.sub(
                 r"- Never hand-edit [^\n]*sidecar://dashboard[^\n]*",
-                "- Standalone 模式通过 `py -3 $COORD daemon start|stop|status` 启停后台守护进程（首次 `register`/`acquire` 会自动懒拉起）。",
+                "- Standalone 后台守护进程通过 `py -3 $COORD daemon start|stop|status` 管理（首次 `register`/`acquire` 会自动懒拉起）；会话控制能力通过 `AGENT_BRIDGE_CONTRACT.md` 与 `<core_root>/agent_bridge.py` 按需自补全，运行 `py -3 $COORD bridge-status` 查看。",
                 text,
             )
     return text
@@ -939,7 +923,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         copied = _sync_tree(
             SRC_PIPELINE,
             agy_pipe_dst,
-            exclude_rel={"config.json", "sidecars/coordinator/sidecar.json"},
+            exclude_rel={"config.json", "agent_bridge.py", "sidecars/coordinator/sidecar.json"},
             dry_run=dry_run,
             adapt_md_core_root=agy_pipe_dst,
             adapt_md_project_root=proj_root,
@@ -1060,16 +1044,25 @@ def cmd_install(args: argparse.Namespace) -> int:
             core_dst,
             exclude_rel={
                 "config.json",
+                "agent_bridge.py",
                 "hooks.json",
                 "plugin.json",
                 "sidecars/coordinator/sidecar.json",
-                "skills/ra-task-flow/references/manager-agent-runbook.md",
             },
             dry_run=dry_run,
             adapt_md_core_root=core_dst,
             adapt_md_project_root=proj_root,
             agent_name=non_agy[0],
         )
+        # Scaffold user/Agent-owned local agent_bridge.py once (NEVER overwritten on upgrades)
+        bridge_dst = core_dst / "agent_bridge.py"
+        bridge_tmpl = SRC_PIPELINE / "agent_bridge.example.py"
+        bridge_action = "preserved"
+        if not bridge_dst.is_file() and bridge_tmpl.is_file():
+            bridge_action = "scaffolded"
+            if not dry_run:
+                core_dst.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(bridge_tmpl, bridge_dst)
         standalone_db = core_dst / "data" / "coordinator.sqlite"
         core_has_cfg = (core_dst / "config.json").is_file()
         core_overrides: Dict[str, Any] = {
@@ -1106,6 +1099,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "dest": str(core_dst),
                 "files_synced": core_copied,
                 "config_action": core_cfg_state,
+                "agent_bridge": {"path": str(bridge_dst), "action": bridge_action},
                 "monitor_shortcut": str(monitor_bat),
                 "daemon_shortcuts": daemon_bats,
             }

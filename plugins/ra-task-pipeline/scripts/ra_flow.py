@@ -26,6 +26,7 @@ for p in (SCRIPT_DIR, COORDINATOR_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from agent_bridge import build_session_bridge  # noqa: E402
 from ag_runtime import cleanup_idle_agent_editors  # noqa: E402
 from common import (  # noqa: E402
     DEFAULT_BRIDGE_DB,
@@ -519,7 +520,9 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         build_cfg_str = str(cfg.get("ue_build_config") or "").strip()
         build_label = f"{build_cfg_str} 编译" if build_cfg_str else "项目 C++ 编译"
         is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        queue_hint = "协调器内置防饿死排队与自动唤醒，正常排队即可" if is_agy_mode else "协调器提供原子锁与独立守护进程排队晋升，按需轮询即可"
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT)
+        can_wake = is_agy_mode or bridge.supports("send_message")
+        queue_hint = "协调器内置防饿死排队与自动唤醒，正常排队即可" if can_wake else "协调器提供原子锁与排队晋升通知（补全 agent_bridge.py `send_message` 后可自动唤醒）"
         next_instruction = (
             f"1) 如涉及项目 C++ 修改、{build_label}或停编辑器，直接申请 `ra_coord.py acquire --mode EXCLUSIVE_SHUTDOWN_BUILD`（{queue_hint}）；\n"
             "2) 如需跑 PIE 复验，申请 `ra_coord.py acquire --mode PIE_EXCLUSIVE`；\n"
@@ -677,7 +680,9 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         rev_tag = f"（r{svn_rev}）" if svn_rev else ""
         eff_summary = summary or f"Jenkins RA/Editor 打板校验完成{rev_tag}，待用户验收与审核 Jira 流转草案"
         is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        close_tail = "清理临时工作区及归档会话。" if is_agy_mode else "清理临时工作区。"
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT)
+        can_archive = is_agy_mode or bridge.supports("archive_session")
+        close_tail = "清理临时工作区及归档会话。" if can_archive else "清理临时工作区。"
         notify_spec = {
             "level": "MILESTONE",
             "title": f"{jira_key} 打板通过{rev_tag}，待验收流转",
@@ -701,7 +706,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         close_ask = (
             "并顺带询问是否确认在流转与白名单清理完成后归档本会话"
-            if is_agy_mode
+            if can_archive
             else "并顺带询问是否确认在流转完成后清理临时工作区"
         )
         next_instruction = (
@@ -765,10 +770,11 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         else:
             hist_step = "1) 如有值得沉淀的根因与修改说明，确认关键结论已完整留存（可按项目 `.agents/records/` 规范留档，或在个人 `config.json` 配置 `archive_doc_dir`）；\n"
         is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
         archive_hint = (
             "3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查，随后按用户二次确认执行 `ra_coord.py archive-session` 归档本会话。"
-            if is_agy
-            else "3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查即可收口。"
+            if can_archive
+            else "3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查即可收口（若已在 `agent_bridge.py` 补全 `archive_session` 可自动解锁会话归档）。"
         )
         next_instruction = (
             hist_step
@@ -793,20 +799,21 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         }
         proj_root = str(cfg.get("project_root") or st.get("project_root") or r"C:\Zero")
         is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
         archive_cmd = (
             f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"任务完成并经用户确认归档\""
         )
-        if is_agy:
+        if can_archive:
             next_instruction = (
                 f"1) 运行一次轻量 `svn status` 确认 `{proj_root}` 无临时目录或测试桩残留；\n"
-                "2) 若用户已明确二次确认归档本会话，执行下方 `ra_coord.py archive-session`（默认空闲后由 Coordinator Sidecar 自动通过 `ConversationService/UpdateConversation(archived=true)` 归档），随后输出最终结语并立即结束本轮进入 `IDLE`；\n"
-                "3) 若用户尚未确认归档，向用户总结收尾结果并二次确认“任务已解绑与清理完毕，是否现在归档本会话？”（严禁声称“AGY cli 不支持归档”，严禁调用删除会话接口）。"
+                "2) 若用户已明确二次确认归档本会话，执行下方 `ra_coord.py archive-session`（默认空闲后由协调器守护进程通过 Agent Session Bridge 自动归档），随后输出最终结语并立即结束本轮进入 `IDLE`；\n"
+                "3) 若用户尚未确认归档，向用户总结收尾结果并二次确认“任务已解绑与清理完毕，是否现在归档本会话？”（严禁调用不可逆的删除会话接口）。"
             )
             next_commands = [archive_cmd]
         else:
             next_instruction = (
                 f"1) 运行一次轻量 `svn status` 确认 `{proj_root}` 无临时目录或测试桩残留；\n"
-                "2) 向用户总结收尾结果即可完成本任务。"
+                "2) 向用户总结收尾结果即可完成本任务（如需支持自动归档，可按 `AGENT_BRIDGE_CONTRACT.md` 补全本地 `agent_bridge.py` 的 `archive_session`）。"
             )
             next_commands = []
 
@@ -828,6 +835,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "skip_if_watched": False,
         }
         is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
         archive_cmd = (
             f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"用户声明任务终止并确认归档\""
         )
@@ -835,15 +843,15 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "1) 确认已停掉本任务自启 PIE 与仍在运行的后台任务（如 `jenkins_watch.py`、`schedule` 定时器）；\n"
             "2) 运行 `svn status` 向用户清晰汇报遗留的未提交代码/临时复现资产及临时工作区目录，确认代码/资产还原或保留、临时工作区白名单清理或保留；\n"
             + (
-                "3) 现场处置妥当并**经用户二次确认归档**后，执行下方 `ra_coord.py archive-session` 登记空闲后自动归档，随后输出最终结语并立即结束本轮进入 `IDLE`（严禁声称“AGY cli 不支持归档”，严禁调用删除会话接口）。"
-                if is_agy
+                "3) 现场处置妥当并**经用户二次确认归档**后，执行下方 `ra_coord.py archive-session` 登记空闲后自动归档，随后输出最终结语并立即结束本轮进入 `IDLE`（严禁调用不可逆的删除会话接口）。"
+                if can_archive
                 else "3) 现场处置妥当后向用户汇报收口结论即可结束本任务。"
             )
         )
         next_commands = []
         if task_dir.exists():
             next_commands.append(f"py -3 \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --dry-run")
-        if is_agy:
+        if can_archive:
             next_commands.append(archive_cmd)
 
     # ---- Send Feishu notification & persist dual ledgers ----

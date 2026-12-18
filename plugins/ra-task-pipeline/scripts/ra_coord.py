@@ -27,6 +27,11 @@ for p in (SCRIPT_DIR, COORDINATOR_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from agent_bridge import (  # noqa: E402
+    BRIDGE_CAPABILITY_KEYS,
+    AgentBridgeError,
+    build_session_bridge,
+)
 from ag_runtime import (  # noqa: E402
     AntigravityError,
     AntigravityRuntime,
@@ -120,6 +125,10 @@ def cmd_register(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         cid = f"standalone:{args.task_id}"
     if not cid:
         raise ValueError("Missing conversation_id (pass --conv-id or set ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / RA_SESSION_ID).")
+    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    init_offset: Optional[int] = None
+    if bridge.driver_name != "agy" and bridge.supports("read_transcript_delta"):
+        init_offset = bridge.current_transcript_end_offset(cid)
     res = store.register_task(
         task_id=args.task_id,
         conv_id=cid,
@@ -130,6 +139,7 @@ def cmd_register(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         summary=args.summary or "",
         phase=args.phase or "INTAKE",
         takeover=bool(args.takeover),
+        initial_transcript_offset=init_offset,
     )
     if res.get("ok") and _maybe_autostart_standalone_daemon(store, cfg, args):
         res["standalone_daemon_autostarted"] = True
@@ -298,14 +308,18 @@ def cmd_inspect_occupant(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 def cmd_message(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     store = _resolve_store(args, cfg)
-    ag = AntigravityRuntime()
-    if str(cfg.get("coordinator_mode") or "agy").strip().lower() == "standalone" and not ag.has_ls_env():
+    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    if not bridge.supports("send_message"):
         print(
             json.dumps(
                 {
                     "ok": True,
-                    "status": "skipped_non_agy",
-                    "reason": "Cross-session steering (`message`) requires Antigravity (AGY) LS RPC and is disabled in standalone mode.",
+                    "status": "not_supported",
+                    "driver": bridge.driver_name,
+                    "reason": (
+                        "Active Agent Session Bridge does not yet implement `send_message`. "
+                        f"Implement `handle_send_message` in `{PLUGIN_ROOT / 'agent_bridge.py'}` per AGENT_BRIDGE_CONTRACT.md to enable cross-session directives."
+                    ),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -316,14 +330,14 @@ def cmd_message(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     text = str(args.text or "").strip()
     if not target_cid or not text:
         raise ValueError("Both --conv-id and --text are required.")
-    steer = not bool(getattr(args, "no_steer", False))
-    send_res = ag.send_message(target_cid, text, steer=steer)
+    steer = (not bool(getattr(args, "no_steer", False))) and bridge.live_steer()
+    send_res = bridge.send_message(target_cid, text, steer=steer)
     eid = store.record_event(
         "MANAGER_DIRECTIVE",
         f"Sent manager directive to conv {target_cid[:8]}: {text[:140]}",
         task_id=str(getattr(args, "task_id", "") or ""),
         conv_id=target_cid,
-        payload={"steer": steer, "text": text[:1000]},
+        payload={"steer": steer, "text": text[:1000], "driver": bridge.driver_name},
         handled=1,
     )
     print(
@@ -362,14 +376,14 @@ def cmd_preempt_editor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             ttl_sec=int(cfg.get("lease_ttl_sec") or 1800),
             max_skips=int(cfg.get("warm_editor_max_skips") or 3),
         )
-        ag = AntigravityRuntime()
-        if promoted and ag.has_ls_env():
+        bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+        if promoted and bridge.supports("send_message"):
             for grant in promoted:
                 try:
-                    ag.send_message(
+                    bridge.send_message(
                         grant["conv_id"],
                         f"[RA Manager] 已清理占用编辑器 PID {pid} 并为你授予 `{grant['resource_mode']}` 租约 (`{grant['lease_id']}`, 任务 `{grant['task_id']}`)。请立即继续执行。",
-                        steer=True,
+                        steer=bridge.live_steer(),
                     )
                 except Exception:
                     pass
@@ -424,14 +438,21 @@ def cmd_unregister(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 
 def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    ag_probe = AntigravityRuntime()
-    if str(cfg.get("coordinator_mode") or "agy").strip().lower() == "standalone" and not ag_probe.has_ls_env():
+    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+    # In AGY mode, the Sidecar daemon holds LS env even if this CLI shell doesn't;
+    # for non-AGY external bridges, check the bridge's live `archive_session` capability.
+    if (not is_agy_mode) and (not bridge.supports("archive_session")):
         print(
             json.dumps(
                 {
                     "ok": True,
-                    "status": "skipped_non_agy",
-                    "reason": "Session archiving (`ConversationService/UpdateConversation`) is an Antigravity (AGY)-only feature and is a no-op in standalone mode.",
+                    "status": "not_supported",
+                    "driver": bridge.driver_name,
+                    "reason": (
+                        "Active Agent Session Bridge does not yet implement `archive_session`. "
+                        f"Implement `handle_archive_session` in `{PLUGIN_ROOT / 'agent_bridge.py'}` per AGENT_BRIDGE_CONTRACT.md to enable automated session archiving."
+                    ),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -441,7 +462,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     store = _resolve_store(args, cfg)
     cid = _resolve_conv_id(args)
     if not cid:
-        raise ValueError("Missing conversation_id (pass --conv-id or run inside Antigravity).")
+        raise ValueError("Missing conversation_id (pass --conv-id or set ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / CODEX_SESSION_ID / RA_SESSION_ID).")
     task_id = str(getattr(args, "task_id", "") or "").strip()
     reason = str(getattr(args, "reason", "") or "user confirmed session archive").strip()
     archive_now = bool(getattr(args, "now", False))
@@ -468,19 +489,24 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     board = store.get_board(include_closed=False)
     daemon_alive = bool((board.get("daemon") or {}).get("alive"))
-    ag = AntigravityRuntime()
-    self_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    self_cid = (
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CLAUDE_SESSION_ID", "")
+        or os.environ.get("CODEX_SESSION_ID", "")
+        or os.environ.get("RA_SESSION_ID", "")
+    ).strip()
 
     if archive_now:
-        if not ag.has_ls_env():
+        if not bridge.supports("archive_session"):
             print(
                 json.dumps(
                     {
                         "ok": False,
                         "mode": "now",
                         "conv_id": cid,
-                        "error": "Missing ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN for direct archive.",
-                        "hint": "若需空闲后由 Sidecar 自动归档，去掉 `--now` 重试；若需直连 ConversationService，请在具备 LS 环境变量的会话中调用。",
+                        "driver": bridge.driver_name,
+                        "error": "Active runtime bridge cannot execute direct archive in this shell (missing LS env or bridge capability).",
+                        "hint": "若需空闲后由后台守护进程自动归档，去掉 `--now` 重试；非 AGY 环境请先在 agent_bridge.py 实现 `archive_session`。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -489,7 +515,9 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             )
             return 1
         try:
-            ag.update_conversation(cid, archived=True)
+            res = bridge.archive_session(cid, reason=reason)
+            if not res.get("ok"):
+                raise AgentBridgeError(str(res.get("error") or "archive_session failed"))
             store.mark_session_archive_result(
                 conv_id=cid,
                 status="ARCHIVED",
@@ -501,16 +529,17 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 "ok": True,
                 "mode": "now",
                 "status": "ARCHIVED",
+                "driver": bridge.driver_name,
                 "conv_id": cid,
                 "task_id": task_id,
                 "reason": reason,
                 "reversible": True,
             }
             if self_cid and cid == self_cid:
-                payload["warning"] = "已直接归档当前运行中会话；日常建议使用默认空闲后归档模式以避免吞掉飞书最后一条回复。"
+                payload["warning"] = "已直接归档当前运行中会话；日常建议使用默认空闲后归档模式以避免吞掉最后一条回复。"
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
-        except AntigravityError as ex:
+        except (AgentBridgeError, AntigravityError) as ex:
             print(
                 json.dumps(
                     {
@@ -518,7 +547,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                         "mode": "now",
                         "conv_id": cid,
                         "error": str(ex),
-                        "hint": "若命令沙箱拦截了本地 LS 端口，请改用默认模式（去掉 `--now` 由 Coordinator Sidecar 执行）或放行沙箱后重试。",
+                        "hint": "若命令沙箱拦截了本地接口，请改用默认模式（去掉 `--now` 由后台守护进程执行）或放行沙箱后重试。",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -527,7 +556,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             )
             return 1
 
-    # Default --after-idle mode: enqueue in SQLite for Sidecar to execute once conversation enters IDLE
+    # Default --after-idle mode: enqueue in SQLite for Coordinator daemon to execute once session settles to IDLE
     req_res = store.request_session_archive(conv_id=cid, task_id=task_id, reason=reason)
     if not req_res.get("ok"):
         print(json.dumps(req_res, ensure_ascii=False, indent=2))
@@ -540,12 +569,13 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     "ok": True,
                     "mode": "after_idle",
                     "status": "PENDING_IDLE",
+                    "driver": bridge.driver_name,
                     "conv_id": cid,
                     "task_id": task_id,
                     "reason": reason,
                     "daemon_alive": True,
                     "reversible": True,
-                    "hint": "已登记空闲后自动归档。请输出最终收尾结语并立即结束本轮进入 IDLE；Coordinator Sidecar 将在数秒内自动通过 ConversationService/UpdateConversation(archived=true) 完成归档。",
+                    "hint": "已登记空闲后自动归档。请输出最终收尾结语并立即结束本轮进入 IDLE；协调器守护进程将在数秒内通过 Agent Session Bridge 自动完成归档。",
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -553,11 +583,13 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         return 0
 
-    # Sidecar offline fallback: attempt direct RPC immediately if LS env is available
+    # Daemon offline fallback: attempt direct archive immediately if bridge supports it here
     fallback_error = ""
-    if ag.has_ls_env():
+    if bridge.supports("archive_session"):
         try:
-            ag.update_conversation(cid, archived=True)
+            res = bridge.archive_session(cid, reason=reason)
+            if not res.get("ok"):
+                raise AgentBridgeError(str(res.get("error") or "archive_session failed"))
             store.mark_session_archive_result(
                 conv_id=cid,
                 status="ARCHIVED",
@@ -571,19 +603,20 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                         "ok": True,
                         "mode": "offline_fallback_now",
                         "status": "ARCHIVED",
+                        "driver": bridge.driver_name,
                         "conv_id": cid,
                         "task_id": task_id,
                         "reason": reason,
                         "daemon_alive": False,
                         "reversible": True,
-                        "hint": "Coordinator Sidecar 当前未在线，已直接通过 ConversationService/UpdateConversation 完成可逆归档。",
+                        "hint": "Coordinator 守护进程当前未在线，已直接通过 Agent Session Bridge 完成归档。",
                     },
                     ensure_ascii=False,
                     indent=2,
                 )
             )
             return 0
-        except AntigravityError as ex:
+        except (AgentBridgeError, AntigravityError) as ex:
             fallback_error = str(ex)
 
     print(
@@ -592,12 +625,13 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 "ok": True,
                 "mode": "after_idle",
                 "status": "PENDING_IDLE_DAEMON_OFFLINE",
+                "driver": bridge.driver_name,
                 "conv_id": cid,
                 "task_id": task_id,
                 "reason": reason,
                 "daemon_alive": False,
                 "fallback_error": fallback_error,
-                "hint": "已写入待归档队列，但 Coordinator Sidecar 当前离线且直连回退未成功；启动 Sidecar 后会自动归档，或可在放行沙箱后重试 `--now`。",
+                "hint": "已写入待归档队列，但协调器守护进程当前离线且直连回退未成功；启动守护进程后会自动归档，或可在放行沙箱后重试 `--now`。",
             },
             ensure_ascii=False,
             indent=2,
@@ -839,6 +873,114 @@ def cmd_dashboard(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return coord_dashboard.main(sub_argv)
 
 
+def cmd_bridge_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    desc = bridge.describe(force_refresh=True)
+    summary = bridge.status_summary()
+    payload = {
+        "ok": bool(desc.get("ok", True)),
+        "coordinator_mode": str(cfg.get("coordinator_mode") or "agy"),
+        "contract_doc": str(PLUGIN_ROOT / "AGENT_BRIDGE_CONTRACT.md"),
+        "local_bridge_script": str(PLUGIN_ROOT / "agent_bridge.py"),
+        "local_bridge_exists": (PLUGIN_ROOT / "agent_bridge.py").is_file(),
+        "agent_bridge_cmd": cfg.get("agent_bridge_cmd") or [],
+        **summary,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print("=== RA Coordinator Agent Session Bridge ===")
+    print(f"Driver       : {payload['driver']} (agent={payload['agent']}, live_steer={payload['live_steer']})")
+    print(f"Source       : {payload['bridge_source'] or '(none)'}")
+    print(f"Contract Doc : {payload['contract_doc']}")
+    if payload["notes"]:
+        print(f"Notes        : {payload['notes']}")
+    print("Capabilities :")
+    caps = payload["capabilities"]
+    for key in BRIDGE_CAPABILITY_KEYS:
+        mark = "SUPPORTED" if caps.get(key) else "fallback (not implemented)"
+        print(f"  - {key:22s}: {mark}")
+    return 0
+
+
+def cmd_bridge_test(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """Safely verify read-only bridge intents against AGENT_BRIDGE_CONTRACT.md."""
+    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    cid = _resolve_conv_id(args)
+    results: List[Dict[str, Any]] = []
+
+    def _rec(action: str, status: str, detail: str) -> None:
+        results.append({"action": action, "status": status, "detail": detail})
+
+    desc = bridge.describe(force_refresh=True)
+    caps = {k: bool((desc.get("capabilities") or {}).get(k, False)) for k in BRIDGE_CAPABILITY_KEYS}
+    _rec(
+        "describe",
+        "PASS" if desc.get("ok") else "FAIL",
+        f"driver={desc.get('driver')} agent={desc.get('agent')} live_steer={desc.get('live_steer')} supported={sum(caps.values())}/{len(BRIDGE_CAPABILITY_KEYS)}",
+    )
+
+    if caps["list_sessions"]:
+        try:
+            ls_res = bridge.list_sessions(cwd=str(cfg.get("project_root") or ""), limit=10)
+            ok = bool(ls_res.get("ok")) and isinstance(ls_res.get("sessions"), list)
+            _rec("list_sessions", "PASS" if ok else "FAIL", f"returned {len(ls_res.get('sessions') or [])} session(s)")
+        except Exception as ex:
+            _rec("list_sessions", "FAIL", str(ex))
+    else:
+        _rec("list_sessions", "SKIP", "declared unsupported (graceful fallback)")
+
+    if caps["inspect_session"]:
+        if not cid:
+            _rec("inspect_session", "SKIP", "pass --conv-id <session_id> to test live inspect_session")
+        else:
+            try:
+                insp = bridge.inspect_session(cid)
+                ok = bool(insp.get("ok")) and insp.get("run_state") in ("RUNNING", "IDLE", "WAITING_APPROVAL", "ARCHIVED", "UNKNOWN")
+                _rec(
+                    "inspect_session",
+                    "PASS" if ok else "FAIL",
+                    f"run_state={insp.get('run_state')} archived={insp.get('archived')} title={str(insp.get('title') or '')[:40]!r}",
+                )
+            except Exception as ex:
+                _rec("inspect_session", "FAIL", str(ex))
+    else:
+        _rec("inspect_session", "SKIP", "declared unsupported (graceful fallback)")
+
+    if caps["read_transcript_delta"]:
+        if not cid:
+            _rec("read_transcript_delta", "SKIP", "pass --conv-id <session_id> to test seek_end offset probe")
+        else:
+            try:
+                delta = bridge.scan_transcript_delta(cid, -1)
+                _rec(
+                    "read_transcript_delta",
+                    "PASS" if isinstance(delta.get("new_offset"), int) else "FAIL",
+                    f"exists={delta.get('exists')} eof_offset={delta.get('new_offset')}",
+                )
+            except Exception as ex:
+                _rec("read_transcript_delta", "FAIL", str(ex))
+    else:
+        _rec("read_transcript_delta", "SKIP", "declared unsupported (graceful fallback)")
+
+    for mut_action in ("send_message", "create_session", "archive_session"):
+        if caps[mut_action]:
+            _rec(mut_action, "SKIP", "declared supported (mutating action skipped in safe read-only bridge-test)")
+        else:
+            _rec(mut_action, "SKIP", "declared unsupported (graceful fallback)")
+
+    has_fail = any(r["status"] == "FAIL" for r in results)
+    payload = {"ok": not has_fail, "driver": bridge.driver_name, "checks": results}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("=== RA Agent Session Bridge Contract Verification ===")
+        for r in results:
+            print(f"  [{r['status']:4s}] {r['action']:22s} {r['detail']}")
+    return 1 if has_fail else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="RA Task Pipeline Coordinator CLI (leases, file-scope board, escalations).")
     p.add_argument("--config", default="", help="Optional path to ra-task-pipeline config.json")
@@ -972,6 +1114,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=0, help="Localhost port (0 = auto)")
     p_ui.add_argument("--no-open", action="store_true", help="Print URL without opening browser")
     p_ui.set_defaults(func=cmd_dashboard)
+
+    p_bs = sub.add_parser("bridge-status", help="Inspect active Agent Session Bridge driver and supported intents")
+    p_bs.add_argument("--json", action="store_true")
+    p_bs.set_defaults(func=cmd_bridge_status)
+
+    p_bt = sub.add_parser("bridge-test", help="Run safe read-only contract verification against the active Agent Session Bridge")
+    p_bt.add_argument("--conv-id", default="", help="Optional session ID to test inspect_session and read_transcript_delta")
+    p_bt.add_argument("--json", action="store_true")
+    p_bt.set_defaults(func=cmd_bridge_test)
 
     return p
 

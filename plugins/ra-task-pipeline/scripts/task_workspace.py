@@ -302,30 +302,20 @@ def _check_previous_conversation_active(
         except sqlite3.Error:
             pass
 
-    # 2. Check Antigravity ConversationService if available in env
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if addr and csrf:
-        try:
-            req = urllib.request.Request(
-                f"http://{addr}/product.v1.ConversationService/GetConversation",
-                data=json.dumps({"conversationId": cid}).encode("utf-8"),
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "Connect-Protocol-Version": "1",
-                    "x-antigravity-csrf-token": csrf,
-                },
-            )
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                raw = json.loads(resp.read().decode("utf-8") or "{}")
-            conv = raw.get("conversation") or raw
-            archived = bool((conv.get("annotations") or {}).get("archived", False))
-            run_state = str((conv.get("state") or {}).get("runState") or "")
-            if (not archived) and run_state == "RUN_STATE_RUNNING":
-                return True, f"previous conversation {cid[:8]} is still RUN_STATE_RUNNING (not archived)"
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
-            pass
+    # 2. Check active session via Agent Session Bridge (works for AGY LS RPC and any external agent_bridge.py)
+    coord_dir = SCRIPT_DIR.parent / "sidecars" / "coordinator"
+    if coord_dir.is_dir() and str(coord_dir) not in sys.path:
+        sys.path.insert(0, str(coord_dir))
+    try:
+        from agent_bridge import build_session_bridge  # type: ignore
+
+        bridge = build_session_bridge(cfg, core_root=SCRIPT_DIR.parent)
+        if bridge.supports("inspect_session"):
+            insp = bridge.inspect_session(cid)
+            if insp.get("ok") and (not bool(insp.get("archived", False))) and str(insp.get("run_state") or "") == "RUNNING":
+                return True, f"previous conversation {cid[:8]} is still RUNNING (via {bridge.driver_name} bridge)"
+    except Exception:
+        pass
 
     return False, ""
 

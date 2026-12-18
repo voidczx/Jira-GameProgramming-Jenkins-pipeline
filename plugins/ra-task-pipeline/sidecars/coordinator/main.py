@@ -175,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.mode:
                     cfg_reloader.cfg["coordinator_mode"] = args.mode
                 daemon.cfg = cfg_reloader.cfg
+                from agent_bridge import build_session_bridge
+
+                daemon.bridge = build_session_bridge(cfg_reloader.cfg, ag=ag, core_root=PLUGIN_ROOT)
                 poll_sec = max(3, int(cfg_reloader.cfg.get("coordinator_poll_sec", 10)))
             daemon.tick(force_editor_probe=first)
             first = False

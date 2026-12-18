@@ -262,6 +262,7 @@ def load_plugin_config(config_path: Optional[Path] = None) -> Dict[str, Any]:
         "ue_build_config": "",
         "zero_project_id": "",
         "coordinator_mode": "agy",
+        "agent_bridge_cmd": [],
         "standalone_daemon_autostart": True,
         "require_pie_visual_evidence": True,
         "jira_non_technical_comment_policy": True,

@@ -23,6 +23,11 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from agent_bridge import (
+    AgentBridgeError,
+    AgentSessionBridge,
+    build_session_bridge,
+)
 from ag_runtime import (
     AntigravityError,
     AntigravityRuntime,
@@ -101,6 +106,7 @@ class CoordinatorDaemon:
         editor_kill_fn: Callable[[int, str], Dict[str, Any]] = terminate_agent_editor,
         feishu_alert_fn: Callable[..., bool] = send_feishu_alert,
         clock_fn: Callable[[], float] = now_ts,
+        bridge: Optional[AgentSessionBridge] = None,
     ):
         self.store = store
         self.ag = ag
@@ -111,6 +117,7 @@ class CoordinatorDaemon:
         self.editor_kill_fn = editor_kill_fn
         self.feishu_alert_fn = feishu_alert_fn
         self.clock_fn = clock_fn
+        self.bridge: AgentSessionBridge = bridge or build_session_bridge(cfg, ag=ag, core_root=PLUGIN_ROOT)
         self.batch_history_dir = self.data_dir / "batch_history"
         self.batch_history_dir.mkdir(parents=True, exist_ok=True)
 
@@ -253,11 +260,28 @@ class CoordinatorDaemon:
         ]
         ed_str = ", ".join(editors_brief) if editors_brief else "无运行中 Editor"
 
+        can_send = self.bridge.supports("send_message")
+        use_steer = self.bridge.live_steer()
         for grant in promoted:
             cid = grant["conv_id"]
-            if self.is_standalone():
+            woke_via_bridge = False
+            if cid and can_send:
+                msg = (
+                    f"[RA Coordinator] 已为你授予 `{grant['resource_mode']}` 租约 (`{grant['lease_id']}`, "
+                    f"任务 `{grant['task_id']}`)。当前 Editor 状态：{ed_str}。"
+                    f"请立即继续执行验证，并在完成后调用 `ra_coord.py release --lease-id {grant['lease_id']}` 归还租约。"
+                )
+                try:
+                    res = self.bridge.send_message(cid, msg, steer=use_steer)
+                    if res.get("ok") and res.get("delivered", True):
+                        woke_via_bridge = True
+                        self.logger.info("Woke waiter %s (%s) with lease %s", grant["task_id"], cid[:8], grant["lease_id"])
+                except Exception as ex:
+                    self.logger.warning("Failed waking waiter %s (%s): %s", grant["task_id"], cid[:8], ex)
+
+            if not woke_via_bridge and (self.is_standalone() or not can_send):
                 self.logger.info(
-                    "Standalone promoted waiter %s (%s) with lease %s (%s)",
+                    "Promoted waiter %s (%s) with lease %s (%s); falling back to Feishu notice",
                     grant["task_id"],
                     cid[:8] if cid else "-",
                     grant["lease_id"],
@@ -279,27 +303,20 @@ class CoordinatorDaemon:
                             skip_if_watched=False,
                         )
                     except Exception as ex:
-                        self.logger.warning("Standalone promotion Feishu alert failed: %s", ex)
-                continue
-            if not cid or not self.ag.has_ls_env():
-                continue
-            msg = (
-                f"[RA Coordinator] 已为你授予 `{grant['resource_mode']}` 租约 (`{grant['lease_id']}`, "
-                f"任务 `{grant['task_id']}`)。当前 Editor 状态：{ed_str}。"
-                f"请立即继续执行验证，并在完成后调用 `ra_coord.py release --lease-id {grant['lease_id']}` 归还租约。"
-            )
-            try:
-                self.ag.send_message(cid, msg, steer=True)
-                self.logger.info("Woke waiter %s (%s) with lease %s", grant["task_id"], cid[:8], grant["lease_id"])
-            except Exception as ex:
-                self.logger.warning("Failed waking waiter %s (%s): %s", grant["task_id"], cid[:8], ex)
+                        self.logger.warning("Promotion Feishu alert failed: %s", ex)
         return promoted
 
     # ---- Step 3: Active Task & Lease Watchdog ----
 
     def _run_watchdog_on_tasks(self) -> Dict[str, int]:
         stats = {"checked": 0, "nudges": 0, "feishu_alerts": 0, "escalations": 0, "revoked": 0}
-        if not self.ag.has_ls_env():
+        caps = self.bridge.capabilities()
+        can_inspect = bool(caps.get("inspect_session"))
+        can_list = bool(caps.get("list_sessions"))
+        can_delta = bool(caps.get("read_transcript_delta"))
+        can_send = bool(caps.get("send_message"))
+        use_steer = self.bridge.live_steer()
+        if not (can_inspect or can_list or can_delta):
             return stats
 
         board = self.store.get_board(include_closed=False)
@@ -310,10 +327,17 @@ class CoordinatorDaemon:
             return stats
 
         trajs: Dict[str, Any] = {}
-        try:
-            trajs = self.ag.get_all_trajectories()
-        except Exception as ex:
-            self.logger.debug("GetAllCascadeTrajectories failed: %s", ex)
+        sessions_by_cid: Dict[str, Dict[str, Any]] = {}
+        if can_list:
+            try:
+                listed = self.bridge.list_sessions(cwd=str(self.cfg.get("project_root") or ""))
+                trajs = dict(listed.get("trajectories") or {})
+                for item in listed.get("sessions") or []:
+                    scid = str(item.get("conv_id") or "").strip()
+                    if scid:
+                        sessions_by_cid[scid] = item
+            except Exception as ex:
+                self.logger.debug("bridge.list_sessions failed: %s", ex)
 
         now = self.clock_fn()
         idle_lease_sec = self._cfg_int("idle_with_lease_sec", 120)
@@ -334,21 +358,29 @@ class CoordinatorDaemon:
                 continue
             stats["checked"] += 1
 
-            # Query conversation state
-            try:
-                conv = self.ag.get_conversation(cid)
-            except AntigravityError as ex:
-                if "404" in str(ex) or "not_found" in str(ex).lower():
-                    self.logger.info("Conversation %s for task %s no longer exists; closing task", cid[:8], tid)
-                    self.store.unregister_task(task_id=tid, final_phase="ARCHIVED")
-                    stats["revoked"] += 1
+            archived = False
+            run_state = "UNKNOWN"
+            inspected_waiting: Optional[Dict[str, Any]] = None
+            if can_inspect:
+                try:
+                    insp = self.bridge.inspect_session(cid)
+                    if insp.get("ok"):
+                        archived = bool(insp.get("archived", False))
+                        run_state = str(insp.get("run_state") or "IDLE")
+                        inspected_waiting = insp.get("waiting") if isinstance(insp.get("waiting"), dict) else None
+                except (AgentBridgeError, AntigravityError) as ex:
+                    if "404" in str(ex) or "not_found" in str(ex).lower():
+                        self.logger.info("Conversation %s for task %s no longer exists; closing task", cid[:8], tid)
+                        self.store.unregister_task(task_id=tid, final_phase="ARCHIVED")
+                        stats["revoked"] += 1
+                        continue
+                    self.logger.debug("inspect_session(%s) failed: %s", cid[:8], ex)
                     continue
-                self.logger.debug("GetConversation(%s) failed: %s", cid[:8], ex)
-                continue
+            elif cid in sessions_by_cid:
+                archived = bool(sessions_by_cid[cid].get("archived", False))
+                run_state = str(sessions_by_cid[cid].get("run_state") or "UNKNOWN")
 
-            archived = bool((conv.get("annotations") or {}).get("archived", False))
-            run_state = str((conv.get("state") or {}).get("runState") or "RUN_STATE_IDLE")
-            if archived:
+            if archived or run_state == "ARCHIVED":
                 self.logger.info("Conversation %s for task %s was archived; marking task ARCHIVED", cid[:8], tid)
                 self.store.unregister_task(task_id=tid, final_phase="ARCHIVED")
                 stats["revoked"] += 1
@@ -361,7 +393,26 @@ class CoordinatorDaemon:
             made_disk_progress = (rep_mtime > ws["last_report_mtime"] + 0.1) or (tl_mtime > ws["last_timeline_mtime"] + 0.1)
 
             # Incremental transcript scan
-            delta = self.ag.scan_transcript_delta(cid, ws["transcript_offset"])
+            delta = (
+                self.bridge.scan_transcript_delta(cid, ws["transcript_offset"])
+                if can_delta
+                else {
+                    "exists": False,
+                    "new_offset": ws["transcript_offset"],
+                    "max_step_index": -1,
+                    "new_compactions": 0,
+                    "compaction_events": [],
+                    "offline_uasset_hits": [],
+                    "project_write_count": 0,
+                    "last_project_write_step": -1,
+                    "last_planner_had_tools": None,
+                    "last_planner_content": "",
+                    "looks_like_missed_schedule": False,
+                    "bg_tasks_started": [],
+                    "bg_tasks_finished": [],
+                    "bg_tasks_cleared": False,
+                }
+            )
             if delta["exists"]:
                 ws["transcript_offset"] = delta["new_offset"]
                 if delta["max_step_index"] > ws["last_step_index"]:
@@ -499,7 +550,17 @@ class CoordinatorDaemon:
             ws["compaction_timestamps"] = comp_ts
 
             # Check waitingSteps (approval / ask_question card stuck waiting on human)
-            waiting_info = extract_waiting_key(trajs.get(cid) or {})
+            waiting_info: Optional[Tuple[str, str]] = None
+            if inspected_waiting and inspected_waiting.get("key"):
+                waiting_info = (str(inspected_waiting["key"]), str(inspected_waiting.get("kind") or "approval"))
+            elif cid in sessions_by_cid and isinstance(sessions_by_cid[cid].get("waiting"), dict):
+                sw = sessions_by_cid[cid]["waiting"]
+                if sw.get("key"):
+                    waiting_info = (str(sw["key"]), str(sw.get("kind") or "approval"))
+            elif cid in trajs:
+                waiting_info = extract_waiting_key(trajs.get(cid) or {})
+            elif run_state == "WAITING_APPROVAL":
+                waiting_info = (f"{cid}:waiting:{ws['last_step_index']}", "approval")
             if waiting_info:
                 wkey, wkind = waiting_info
                 if ws["waiting_key"] != wkey:
@@ -546,15 +607,16 @@ class CoordinatorDaemon:
                 if ws["last_escalated_key"] != esc_key:
                     ws["last_escalated_key"] = esc_key
                     ws["last_escalated_at"] = now
-                    try:
-                        self.ag.send_message(
-                            cid,
-                            "[RA Coordinator Guard] 检测到尝试离线二进制解析 `.uasset`/`.umap`。"
-                            "请立即停止离线解析，将已有结论写入 `report.md`，并通过 `ra_coord.py acquire --mode READ_ONLY_MCP` 排队等待在线 `ue-mcp` 查询。",
-                            steer=True,
-                        )
-                    except Exception:
-                        pass
+                    if can_send:
+                        try:
+                            self.bridge.send_message(
+                                cid,
+                                "[RA Coordinator Guard] 检测到尝试离线二进制解析 `.uasset`/`.umap`。"
+                                "请立即停止离线解析，将已有结论写入 `report.md`，并通过 `ra_coord.py acquire --mode READ_ONLY_MCP` 排队等待在线 `ue-mcp` 查询。",
+                                steer=use_steer,
+                            )
+                        except Exception:
+                            pass
                     self.store.record_event(
                         "WATCHDOG_OFFLINE_UASSET",
                         f"Task {tid} attempted offline .uasset binary parsing",
@@ -577,19 +639,19 @@ class CoordinatorDaemon:
                 and steps_since_progress >= comp_min_steps
             )
             in_step_burst = steps_since_progress >= spin_steps
-            if is_active_task and (in_compaction_loop or in_step_burst) and run_state == "RUN_STATE_RUNNING":
+            if is_active_task and (in_compaction_loop or in_step_burst) and run_state == "RUNNING":
                 reason_tag = "compaction_loop" if in_compaction_loop else "step_burst"
                 esc_key = f"{reason_tag}:{cid}:{len(comp_ts)}:{steps_since_progress // max(1, spin_steps)}"
                 if ws["last_escalated_key"] != esc_key and (now - ws["last_escalated_at"]) >= 180:
                     ws["last_escalated_key"] = esc_key
                     ws["last_escalated_at"] = now
-                    if steps_since_progress >= spin_emergency or in_compaction_loop:
+                    if can_send and (steps_since_progress >= spin_emergency or in_compaction_loop):
                         try:
-                            self.ag.send_message(
+                            self.bridge.send_message(
                                 cid,
                                 f"[RA Coordinator Guard] 检测到疑似空转（近 {steps_since_progress} 步无工作区文件/代码写入/heartbeat 进展，"
                                 f"窗口内连续无进展压缩 {len(comp_ts)} 次）。请立刻收束当前思路，把阶段性发现写入 `report.md` 并调用 `ra_coord.py heartbeat`。",
-                                steer=True,
+                                steer=use_steer,
                             )
                         except Exception:
                             pass
@@ -608,35 +670,36 @@ class CoordinatorDaemon:
                     stats["escalations"] += 1
 
             # Watchdog C: Leaked/stalled background run_command OR genuine silent IDLE
-            if has_legit_idle_shield or run_state == "RUN_STATE_RUNNING":
+            if has_legit_idle_shield or run_state == "RUNNING":
                 ws["missed_sched_flag"] = 0
 
             # Sub-case C1: Awaited non-timer background run_command has produced no log output for >= bg_cmd_silent_sec
-            if stalled_bg_cmds and run_state == "RUN_STATE_IDLE" and (not is_queued):
+            if stalled_bg_cmds and run_state == "IDLE" and (not is_queued):
                 stalled = stalled_bg_cmds[0]
-                if ws["nudge_count"] < max_nudges and (now - ws["last_nudge_at"]) >= 90:
+                if can_send and ws["nudge_count"] < max_nudges and (now - ws["last_nudge_at"]) >= 90:
                     try:
-                        self.ag.send_message(
+                        res = self.bridge.send_message(
                             cid,
                             f"[RA Coordinator Watchdog] 检测到后台命令 `{stalled['task_id']}` 已连续 "
                             f"{stalled['silent_sec']}s 无任何日志输出（疑似卡死或后台任务泄露：{stalled['desc']}）。"
-                            f"请立即调用 `manage_task(status/kill)` 检查并清理该后台任务，避免长期卡住或占用租约。",
-                            steer=True,
+                            f"请立即调用 `manage_task(status/kill)`（或对应后台任务工具）检查并清理该后台任务，避免长期卡住或占用租约。",
+                            steer=use_steer,
                         )
-                        ws["nudge_count"] += 1
-                        ws["last_nudge_at"] = now
-                        self.store.record_event(
-                            "AUTO_NUDGE_BG_STALL",
-                            f"Auto-nudged task {tid} for silent background command {stalled['task_id']} ({stalled['silent_sec']}s silent)",
-                            task_id=tid,
-                            conv_id=cid,
-                            payload=stalled,
-                            handled=1,
-                        )
-                        stats["nudges"] += 1
+                        if res.get("ok") and res.get("delivered", True):
+                            ws["nudge_count"] += 1
+                            ws["last_nudge_at"] = now
+                            self.store.record_event(
+                                "AUTO_NUDGE_BG_STALL",
+                                f"Auto-nudged task {tid} for silent background command {stalled['task_id']} ({stalled['silent_sec']}s silent)",
+                                task_id=tid,
+                                conv_id=cid,
+                                payload=stalled,
+                                handled=1,
+                            )
+                            stats["nudges"] += 1
                     except Exception as ex:
                         self.logger.warning("BG-stall nudge failed for %s: %s", cid[:8], ex)
-                elif ws["nudge_count"] >= max_nudges and (now - ws["last_escalated_at"]) >= 180:
+                elif (not can_send or ws["nudge_count"] >= max_nudges) and (now - ws["last_escalated_at"]) >= 180:
                     ws["last_escalated_key"] = f"bg_stall:{cid}:{stalled['task_id']}"
                     ws["last_escalated_at"] = now
                     self.store.record_event(
@@ -648,7 +711,7 @@ class CoordinatorDaemon:
                         handled=0,
                     )
                     stats["escalations"] += 1
-            elif run_state == "RUN_STATE_IDLE" and (not is_queued) and (not has_legit_idle_shield):
+            elif run_state == "IDLE" and (not is_queued) and (not has_legit_idle_shield):
                 if step_advanced:
                     # Worker just finished a step this tick -> persist whether prose looked like missed schedule
                     # and start fresh confirmation window instead of firing immediately.
@@ -665,43 +728,44 @@ class CoordinatorDaemon:
                         if idle_age >= required_wait:
                             # Double-check live runState right before nudging to avoid racing a waking timer
                             still_idle = True
-                            try:
-                                recheck = self.ag.get_conversation(cid)
-                                if str((recheck.get("state") or {}).get("runState") or "") != "RUN_STATE_IDLE":
-                                    still_idle = False
-                            except AntigravityError:
-                                pass
+                            if can_inspect:
+                                try:
+                                    recheck = self.bridge.inspect_session(cid)
+                                    if recheck.get("ok") and str(recheck.get("run_state") or "") != "IDLE":
+                                        still_idle = False
+                                except (AgentBridgeError, AntigravityError):
+                                    pass
                             if not still_idle:
                                 ws["idle_with_lease_since"] = 0.0
                                 ws["missed_sched_flag"] = 0
-                            elif ws["nudge_count"] < max_nudges and (now - ws["last_nudge_at"]) >= 90:
+                            elif can_send and ws["nudge_count"] < max_nudges and (now - ws["last_nudge_at"]) >= 90:
                                 lease_desc = (
                                     f"持续 IDLE {int(idle_age)}s 且仍持有 `{active_leases_by_conv[cid]['resource_mode']}` 租约 ({active_leases_by_conv[cid]['lease_id']})"
                                     if holds_lease
                                     else f"无活跃定时器且持续 IDLE {int(idle_age)}s（疑似漏设 schedule）"
                                 )
                                 try:
-                                    # Always use steer=True (NEXT_INVOCATION): wakes IDLE immediately and never piles up in Queued Messages
-                                    self.ag.send_message(
+                                    res = self.bridge.send_message(
                                         cid,
                                         f"[RA Coordinator Watchdog] 检测到任务 `{tid}` 异常静默（{lease_desc}）。"
-                                        f"请立即查验状态并继续推进；若等待异步 PIE 剧本请同轮调用 `schedule`，"
+                                        f"请立即查验状态并继续推进；若等待异步 PIE 剧本请设置唤醒或继续轮询，"
                                         f"若阶段已完成或需用户裁决请更新 phase 并释放租约。",
-                                        steer=True,
+                                        steer=use_steer,
                                     )
-                                    ws["nudge_count"] += 1
-                                    ws["last_nudge_at"] = now
-                                    self.store.record_event(
-                                        "AUTO_NUDGE",
-                                        f"Auto-nudged IDLE task {tid} (#{ws['nudge_count']}: {lease_desc})",
-                                        task_id=tid,
-                                        conv_id=cid,
-                                        handled=1,
-                                    )
-                                    stats["nudges"] += 1
+                                    if res.get("ok") and res.get("delivered", True):
+                                        ws["nudge_count"] += 1
+                                        ws["last_nudge_at"] = now
+                                        self.store.record_event(
+                                            "AUTO_NUDGE",
+                                            f"Auto-nudged IDLE task {tid} (#{ws['nudge_count']}: {lease_desc})",
+                                            task_id=tid,
+                                            conv_id=cid,
+                                            handled=1,
+                                        )
+                                        stats["nudges"] += 1
                                 except Exception as ex:
                                     self.logger.warning("Auto-nudge failed for %s: %s", cid[:8], ex)
-                            elif ws["nudge_count"] >= max_nudges and (now - ws["last_escalated_at"]) >= 180:
+                            elif (not can_send or ws["nudge_count"] >= max_nudges) and (now - ws["last_escalated_at"]) >= 180:
                                 ws["last_escalated_key"] = f"idle_stuck:{cid}:{ws['nudge_count']}"
                                 ws["last_escalated_at"] = now
                                 self.store.record_event(
@@ -717,7 +781,7 @@ class CoordinatorDaemon:
                         ws["idle_with_lease_since"] = 0.0
             else:
                 ws["idle_with_lease_since"] = 0.0
-                if run_state == "RUN_STATE_RUNNING" and step_advanced:
+                if run_state == "RUNNING" and step_advanced:
                     ws["nudge_count"] = 0
 
             self.store.save_watchdog_state(ws)
@@ -751,7 +815,7 @@ class CoordinatorDaemon:
 
     def dispatch_escalations_to_manager(self) -> int:
         pending = self.store.list_unhandled_events(limit=20)
-        if not pending or not self.ag.has_ls_env():
+        if not pending or not (self.bridge.supports("create_session") and self.bridge.supports("send_message")):
             return 0
 
         now = self.clock_fn()
@@ -759,27 +823,30 @@ class CoordinatorDaemon:
         need_spawn = True
 
         if mgr_cid:
-            try:
-                conv = self.ag.get_conversation(mgr_cid)
-                archived = bool((conv.get("annotations") or {}).get("archived", False))
-                if not archived:
-                    need_spawn = False
-            except AntigravityError:
-                need_spawn = True
+            if self.bridge.supports("inspect_session"):
+                try:
+                    insp = self.bridge.inspect_session(mgr_cid)
+                    if insp.get("ok") and not bool(insp.get("archived", False)) and insp.get("run_state") != "ARCHIVED":
+                        need_spawn = False
+                except (AgentBridgeError, AntigravityError):
+                    need_spawn = True
+            else:
+                need_spawn = False
 
         try:
             if need_spawn:
                 prompt = self._build_manager_escalation_prompt(pending, is_initial=True)
-                project_id = str(self.cfg.get("zero_project_id") or "").strip()
                 model = str(self.cfg.get("manager_model") or "pro").strip()
-                created = self.ag.create_conversation(
-                    project_id=project_id,
+                created = self.bridge.create_session(
+                    cwd=str(self.cfg.get("project_root") or ""),
                     title="[RA Manager] 批处理保底调度",
                     model=model,
                     tags=["ra-task-pipeline", "ra-manager"],
                     prompt_text=prompt,
                 )
-                mgr_cid = str(created["id"])
+                mgr_cid = str(created.get("conv_id") or "")
+                if not mgr_cid:
+                    raise AgentBridgeError("create_session returned empty conv_id")
                 self.store.set_kv("active_manager_conv_id", mgr_cid)
                 self.store.set_kv("manager_spawned_at", str(now))
                 self.store.delete_kv("batch_settled_since")
@@ -793,7 +860,7 @@ class CoordinatorDaemon:
                 self.logger.info("Spawned fallback Manager Agent %s for %d events", mgr_cid[:8], len(pending))
             else:
                 prompt = self._build_manager_escalation_prompt(pending, is_initial=False)
-                self.ag.send_message(mgr_cid, prompt, steer=True)
+                self.bridge.send_message(mgr_cid, prompt, steer=self.bridge.live_steer())
                 self.store.delete_kv("batch_settled_since")
                 self.logger.info("Forwarded %d escalations to active Manager Agent %s", len(pending), mgr_cid[:8])
 
@@ -830,33 +897,35 @@ class CoordinatorDaemon:
                 return False
 
             # When waiting_grace > 0 and non-closed tasks exist, require all of them to be WAITING_USER and IDLE
+            can_inspect = self.bridge.supports("inspect_session")
             for t in tasks:
                 if t.get("status") == "ACTIVE":
                     self.store.delete_kv("batch_settled_since")
                     return False
-                if self.ag.has_ls_env() and t.get("conv_id"):
+                if can_inspect and t.get("conv_id"):
                     try:
-                        c = self.ag.get_conversation(t["conv_id"])
-                        if str((c.get("state") or {}).get("runState") or "") == "RUN_STATE_RUNNING":
+                        c = self.bridge.inspect_session(t["conv_id"])
+                        if c.get("ok") and str(c.get("run_state") or "") == "RUNNING":
                             self.store.delete_kv("batch_settled_since")
                             return False
-                    except AntigravityError:
+                    except (AgentBridgeError, AntigravityError):
                         pass
 
             # Manager itself must be IDLE (never archive mid-turn!)
-            if self.ag.has_ls_env():
+            if can_inspect:
                 try:
-                    mconv = self.ag.get_conversation(mgr_cid)
-                    if bool((mconv.get("annotations") or {}).get("archived", False)):
-                        # Already archived externally -> clean state immediately
-                        self.store.delete_kv("active_manager_conv_id")
-                        self.store.delete_kv("manager_spawned_at")
-                        self.store.delete_kv("batch_settled_since")
-                        return True
-                    if str((mconv.get("state") or {}).get("runState") or "") == "RUN_STATE_RUNNING":
-                        self.store.delete_kv("batch_settled_since")
-                        return False
-                except AntigravityError as ex:
+                    mconv = self.bridge.inspect_session(mgr_cid)
+                    if mconv.get("ok"):
+                        if bool(mconv.get("archived", False)) or mconv.get("run_state") == "ARCHIVED":
+                            # Already archived externally -> clean state immediately
+                            self.store.delete_kv("active_manager_conv_id")
+                            self.store.delete_kv("manager_spawned_at")
+                            self.store.delete_kv("batch_settled_since")
+                            return True
+                        if str(mconv.get("run_state") or "") == "RUNNING":
+                            self.store.delete_kv("batch_settled_since")
+                            return False
+                except (AgentBridgeError, AntigravityError) as ex:
                     if "404" in str(ex) or "not_found" in str(ex).lower():
                         self.store.delete_kv("active_manager_conv_id")
                         self.store.delete_kv("manager_spawned_at")
@@ -885,11 +954,11 @@ class CoordinatorDaemon:
         summary_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         archived_ok = False
-        if self.ag.has_ls_env():
+        if self.bridge.supports("archive_session"):
             try:
-                self.ag.update_conversation(mgr_cid, archived=True)
-                archived_ok = True
-            except AntigravityError as ex:
+                res = self.bridge.archive_session(mgr_cid, reason="batch settled")
+                archived_ok = bool(res.get("ok"))
+            except (AgentBridgeError, AntigravityError) as ex:
                 self.logger.warning("Failed archiving Manager %s: %s", mgr_cid[:8], ex)
 
         self.store.delete_kv("active_manager_conv_id")
@@ -1059,11 +1128,12 @@ class CoordinatorDaemon:
     def process_pending_session_archives(self) -> List[str]:
         """Archive user-confirmed completed/aborted worker conversations once they settle to IDLE."""
         pending = self.store.list_pending_session_archives()
-        if not pending or not self.ag.has_ls_env():
+        if not pending or not self.bridge.supports("archive_session"):
             return []
 
         now = self.clock_fn()
         grace = max(0, self._cfg_int("session_archive_idle_grace_sec", 5))
+        can_inspect = self.bridge.supports("inspect_session")
         archived: List[str] = []
 
         for req in pending:
@@ -1090,50 +1160,52 @@ class CoordinatorDaemon:
             if grace > 0 and req_at > 0 and now >= req_at and (now - req_at) < grace:
                 continue
 
+            if can_inspect:
+                try:
+                    insp = self.bridge.inspect_session(cid)
+                except (AgentBridgeError, AntigravityError) as ex:
+                    err_txt = str(ex)
+                    if "404" in err_txt or "not_found" in err_txt.lower():
+                        self.store.mark_session_archive_result(
+                            conv_id=cid,
+                            status="ARCHIVED",
+                            task_id=tid,
+                            reason=reason,
+                            error="conversation already gone (404)",
+                            via="sidecar",
+                        )
+                        archived.append(cid)
+                    else:
+                        self.store.mark_session_archive_result(
+                            conv_id=cid,
+                            status="RETRY",
+                            task_id=tid,
+                            reason=reason,
+                            error=err_txt,
+                            via="sidecar",
+                        )
+                        self.logger.warning("Failed inspecting pending-archive conv %s: %s", cid[:8], ex)
+                    continue
+
+                if insp.get("ok"):
+                    if bool(insp.get("archived", False)) or insp.get("run_state") == "ARCHIVED":
+                        self.store.mark_session_archive_result(
+                            conv_id=cid,
+                            status="ARCHIVED",
+                            task_id=tid,
+                            reason=reason,
+                            via="external_already_archived",
+                        )
+                        archived.append(cid)
+                        continue
+                    if str(insp.get("run_state") or "") == "RUNNING":
+                        # Never archive mid-turn; wait until the conversation finishes replying & goes IDLE
+                        continue
+
             try:
-                conv = self.ag.get_conversation(cid)
-            except AntigravityError as ex:
-                err_txt = str(ex)
-                if "404" in err_txt or "not_found" in err_txt.lower():
-                    self.store.mark_session_archive_result(
-                        conv_id=cid,
-                        status="ARCHIVED",
-                        task_id=tid,
-                        reason=reason,
-                        error="conversation already gone (404)",
-                        via="sidecar",
-                    )
-                    archived.append(cid)
-                else:
-                    self.store.mark_session_archive_result(
-                        conv_id=cid,
-                        status="RETRY",
-                        task_id=tid,
-                        reason=reason,
-                        error=err_txt,
-                        via="sidecar",
-                    )
-                    self.logger.warning("Failed inspecting pending-archive conv %s: %s", cid[:8], ex)
-                continue
-
-            if bool((conv.get("annotations") or {}).get("archived", False)):
-                self.store.mark_session_archive_result(
-                    conv_id=cid,
-                    status="ARCHIVED",
-                    task_id=tid,
-                    reason=reason,
-                    via="external_already_archived",
-                )
-                archived.append(cid)
-                continue
-
-            run_state = str((conv.get("state") or {}).get("runState") or "")
-            if run_state in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-                # Never archive mid-turn; wait until the conversation finishes replying & goes IDLE
-                continue
-
-            try:
-                self.ag.update_conversation(cid, archived=True)
+                res = self.bridge.archive_session(cid, reason=reason)
+                if not res.get("ok"):
+                    raise AgentBridgeError(str(res.get("error") or "archive_session returned ok=false"))
                 self.store.mark_session_archive_result(
                     conv_id=cid,
                     status="ARCHIVED",
@@ -1143,7 +1215,7 @@ class CoordinatorDaemon:
                 )
                 archived.append(cid)
                 self.logger.info("Archived settled task conversation %s (task=%s)", cid[:8], tid or "-")
-            except AntigravityError as ex:
+            except (AgentBridgeError, AntigravityError) as ex:
                 self.store.mark_session_archive_result(
                     conv_id=cid,
                     status="RETRY",
@@ -1223,19 +1295,23 @@ class CoordinatorDaemon:
         self.store.set_kv("daemon_pid", str(os.getpid()))
         self.store.set_kv("daemon_mode", "standalone" if standalone else "agy")
 
+        try:
+            bridge_status = self.bridge.status_summary()
+            self.store.set_kv("agent_bridge_status", json.dumps(bridge_status, ensure_ascii=False))
+        except Exception:
+            bridge_status = {}
+
         probe = self.reconcile_editor_telemetry(force=force_editor_probe)
-        if standalone:
-            wd_stats = {"checked": 0, "nudges": 0, "feishu_alerts": 0, "escalations": 0, "revoked": 0}
-            promoted = self.promote_and_wake_waiters()
-            dispatched = self.dispatch_standalone_escalation_alerts()
-            retired = False
-            archived_sessions: List[str] = []
-        else:
-            wd_stats = self._run_watchdog_on_tasks()
-            promoted = self.promote_and_wake_waiters()
+        wd_stats = self._run_watchdog_on_tasks()
+        promoted = self.promote_and_wake_waiters()
+        can_manager = self.bridge.supports("create_session") and self.bridge.supports("send_message")
+        if can_manager:
             dispatched = self.dispatch_escalations_to_manager()
             retired = self.evaluate_manager_retirement(force=False)
-            archived_sessions = self.process_pending_session_archives()
+        else:
+            dispatched = self.dispatch_standalone_escalation_alerts()
+            retired = False
+        archived_sessions = self.process_pending_session_archives()
         reaped_editors = self.reap_idle_agent_editors()
         notified = self.dispatch_feishu_notifications()
         if notified:

@@ -29,13 +29,18 @@ py -3 $DAEMON --once
 
 # 3. 人工应急与会话归档操作（仅在用户明确要求或二次确认后执行）
 py -3 $COORD release --task-id "<slug>" --revoke --promote-now --note "manual revoke"
-py -3 $COORD archive-session --task-id "<slug>" --reason "用户确认归档已完成/终止的任务会话"   # 默认空闲后由 Sidecar 自动归档；--now 可立即归档其他已空闲会话
+py -3 $COORD archive-session --task-id "<slug>" --reason "用户确认归档已完成/终止的任务会话"   # 默认空闲后由守护进程通过 Agent Session Bridge 自动归档；--now 可立即归档其他已空闲会话
 py -3 $DAEMON --retire-manager   # 强制归档并退役当前保底 Manager Agent
+
+# 4. Agent Session Bridge 能力查看与自检（跨 Agent 通用会话交互拓展口）
+py -3 $COORD bridge-status       # 查看当前桥接驱动及 6 项标准意图启用状态
+py -3 $COORD bridge-test --conv-id "<session_id>"   # 只读契约自验（不触发写入）
 ```
 
 ## References & Diagnostics
 
 - **Worker 侧完整协调与租约协议**：[references/coordinator-protocol.md](references/coordinator-protocol.md)（`ra-task-flow`、`agent-bugfix-verification`、`agent-feature-verification` 共用真源）。
+- **Agent Session Bridge 意图契约（非 AGY 自补全指南）**：安装目录下的 `AGENT_BRIDGE_CONTRACT.md` 与用户自持脚本 `agent_bridge.py`（升级永不覆盖，看门狗按文件 `mtime` 自动热加载；支持在 `config.json` 中用 `agent_bridge_cmd` 指向任意语言桥接脚本）。
 - **Runtime data**: `%USERPROFILE%\.gemini\antigravity\sidecar_data\ra-task-pipeline\coordinator\data\` (`coordinator.sqlite`, `logs/coordinator.log`, `batch_history/*.json`; standalone mode uses the configured `coordinator_db_path`).
 - **Check live Sidecar process**:
   ```powershell

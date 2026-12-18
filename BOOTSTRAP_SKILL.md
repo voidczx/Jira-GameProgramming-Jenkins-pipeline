@@ -45,7 +45,24 @@ py -3 install.py install --agent claude --project-root "<ZeroRoot>" --feishu-mod
 py -3 install.py install --agent codex --project-root "<ZeroRoot>" --feishu-mode none
 ```
 
-- **后续升级**：只需 `git pull` 后运行 `py -3 install.py update --agent <...>`，**绝不会覆盖已有 `config.json` 与个人凭据**。
+- **后续升级**：只需 `git pull` 后运行 `py -3 install.py update --agent <...>`，**绝不会覆盖已有 `config.json`、`agent_bridge.py` 与个人凭据**。
+
+---
+
+## 第 2.5 步（可选，面向非 AGY Agent）：按意图契约自补全会话桥接 (`agent_bridge.py`)
+
+`ra-task-pipeline` 保留完整的协调器、看门狗、保底大脑与会话归档流程（不再为非 AGY 裁剪），所有“看门狗 ↔ 宿主 Agent 会话”的交互均收敛在 **`%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`** 的 6 个标准「自然语言意图 → JSON 执行」接口中：
+
+- 若你是 **Antigravity (AGY)**：内置默认驱动直接可用，跳过本步。
+- 若你是 **Codex / Claude Code / Trae / 其他任意 Agent**：
+  1. 阅读 `%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`；
+  2. 自行实测当前环境下你真实具备的 CLI / 会话日志 / 归档与恢复能力（不要猜测）；
+  3. 向用户确认安全边界后，在 **`%USERPROFILE%\.ra-task-pipeline\agent_bridge.py`**（升级永不覆盖；或 `config.json` 中的 `agent_bridge_cmd`）补全你能安全实现的意图，并在 `CAPABILITIES` 中将对应开关置为 `True`；暂不具备的保持 `False`（看门狗自动单项降级为飞书/看板提醒）；
+  4. 运行自检确认契约合规：
+     ```powershell
+     py -3 "$env:USERPROFILE\.ra-task-pipeline\scripts\ra_coord.py" bridge-status
+     py -3 "$env:USERPROFILE\.ra-task-pipeline\scripts\ra_coord.py" bridge-test --conv-id "<你的当前会话ID>"
+     ```
 
 ---
 

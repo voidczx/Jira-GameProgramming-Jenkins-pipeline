@@ -272,6 +272,28 @@ def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = 
                 pass
             break
 
+    # Read cached Agent Session Bridge status (or probe live if daemon hasn't cached yet)
+    bridge_status: Dict[str, Any] = {}
+    raw_bs = store.get_kv("agent_bridge_status", "")
+    if raw_bs:
+        try:
+            parsed_bs = json.loads(raw_bs)
+            if isinstance(parsed_bs, dict):
+                bridge_status = parsed_bs
+        except ValueError:
+            pass
+    if not bridge_status:
+        try:
+            from agent_bridge import build_session_bridge  # noqa: E402
+
+            cfg_p = Path(str(target.get("config_path") or ""))
+            t_cfg = _read_json_raw(cfg_p) if cfg_p.is_file() else {}
+            t_cfg.setdefault("coordinator_mode", mode)
+            core_r = Path(str(target.get("ra_coord_py") or "")).resolve().parent.parent
+            bridge_status = build_session_bridge(t_cfg, core_root=core_r).status_summary()
+        except Exception:
+            bridge_status = {}
+
     return {
         "ok": True,
         "initialized": True,
@@ -283,6 +305,7 @@ def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = 
             "mode": mode,
             "last_heartbeat_age_sec": d.get("last_heartbeat_age_sec"),
         },
+        "bridge": bridge_status,
         "manager": board.get("manager") or {},
         "editors": board.get("editors") or [],
         "active_leases": leases,
@@ -440,9 +463,12 @@ MONITOR_HTML_TEMPLATE = r"""<!DOCTYPE html>
 </header>
 <main>
   <div id="overlap-banner" class="banner-err" style="display:none"></div>
-  <div class="card" id="summary-bar" style="display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between;">
-    <div><span class="muted">PID:</span> <code id="d-pid">-</code> &nbsp; <span class="muted">心跳延迟:</span> <code id="d-hb">-</code> &nbsp; <span class="muted">DB:</span> <code id="d-db">-</code></div>
-    <div id="d-mgr" class="muted"></div>
+  <div class="card" id="summary-bar" style="display:flex;flex-direction:column;gap:10px;">
+    <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between;">
+      <div><span class="muted">PID:</span> <code id="d-pid">-</code> &nbsp; <span class="muted">心跳延迟:</span> <code id="d-hb">-</code> &nbsp; <span class="muted">DB:</span> <code id="d-db">-</code></div>
+      <div id="d-mgr" class="muted"></div>
+    </div>
+    <div id="bridge-bar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"></div>
   </div>
   <div class="grid-2">
     <div class="card">
@@ -522,9 +548,28 @@ function renderSnapshot(data) {
   document.getElementById("d-hb").textContent = d.last_heartbeat_age_sec != null ? (d.last_heartbeat_age_sec + "s") : "-";
   document.getElementById("d-db").textContent = (data.target && data.target.db_path) || "-";
   const mgr = data.manager || {};
-  document.getElementById("d-mgr").textContent = (d.mode === "standalone")
-    ? "Standalone 模式（无 AGY 保底大脑，异常直转飞书/看板）"
-    : ("保底大脑: " + (mgr.active_conv_id ? mgr.active_conv_id.slice(0, 8) : "IDLE/未唤醒"));
+  const br = data.bridge || {};
+  const bcaps = br.capabilities || {};
+  const canMgr = !!(bcaps.create_session && bcaps.send_message) || d.mode === "agy";
+  document.getElementById("d-mgr").textContent = canMgr
+    ? ("保底大脑: " + (mgr.active_conv_id ? mgr.active_conv_id.slice(0, 8) : "IDLE/未唤醒"))
+    : "保底大脑未接入（按 AGENT_BRIDGE_CONTRACT.md 补全 agent_bridge.py 后自动启用，当前异常直转飞书/看板）";
+
+  const capOrder = [
+    ["inspect_session", "inspect"],
+    ["list_sessions", "list"],
+    ["send_message", "send"],
+    ["create_session", "create"],
+    ["archive_session", "archive"],
+    ["read_transcript_delta", "transcript"],
+  ];
+  const brDriver = br.driver ? `${br.driver}${br.agent && br.agent !== br.driver ? "/" + br.agent : ""}` : "-";
+  const brPills = capOrder.map(([k, lbl]) => {
+    const on = !!bcaps[k];
+    return `<span class="pill ${on ? "ok" : "off"}" title="${esc(k)}: ${on ? "已实现" : "未实现(降级提醒)"}">${on ? "✓" : "○"} ${esc(lbl)}</span>`;
+  }).join("");
+  document.getElementById("bridge-bar").innerHTML =
+    `<span class="muted">🔌 Agent Bridge (<code>${esc(brDriver)}</code>${br.live_steer ? " · live-steer" : ""}):</span> ${brPills}`;
 
   const isAgy = (data.target && data.target.mode_hint === "agy");
   document.getElementById("btn-start").disabled = isAgy && d.alive;
