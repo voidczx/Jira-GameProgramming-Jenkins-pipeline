@@ -54,8 +54,9 @@ from common import (  # noqa: E402
     read_isolated_python_info,
 )
 
-ALL_PIPELINE_SKILLS = (
-    "ra-task-flow",
+PUBLIC_ENTRY_SKILLS = ("ra-task-flow",)
+
+PRIVATE_PIPELINE_SKILLS = (
     "jira-ra-ops",
     "jenkins-ra-ops",
     "feishu-content-reader",
@@ -63,6 +64,17 @@ ALL_PIPELINE_SKILLS = (
     "agent-feature-verification",
     "ra-coordinator-control",
     "zero-svn-delivery",
+)
+
+ALL_PIPELINE_SKILLS = PUBLIC_ENTRY_SKILLS + PRIVATE_PIPELINE_SKILLS
+
+CODEX_ENTRY_OPENAI_YAML = (
+    "interface:\n"
+    '  display_name: "RA Task Flow"\n'
+    '  short_description: "Explicit-invocation ProjectRA/Zero end-to-end delivery pipeline"\n'
+    '  default_prompt: "Use $ra-task-flow to run the ProjectRA/Zero task delivery pipeline."\n'
+    "policy:\n"
+    "  allow_implicit_invocation: false\n"
 )
 
 SUPPORTED_AGENTS = ("agy", "codex")
@@ -469,10 +481,18 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
     def _non_agy_agent_diff(agent_name: str, skills_root: Path) -> Dict[str, Any]:
         installed = standalone_core_dir.is_dir() and (skills_root / "ra-task-flow").is_dir()
         if not installed:
-            return {"installed": False, "up_to_date": False, "changed_count": 0, "added": [], "modified": [], "changed_files": []}
+            return {
+                "installed": False,
+                "up_to_date": False,
+                "changed_count": 0,
+                "added": [],
+                "modified": [],
+                "changed_files": [],
+                "legacy_polluted_skills": [],
+            }
         added: List[str] = [f"core/{x}" for x in sa_core_diff["added"]]
         modified: List[str] = [f"core/{x}" for x in sa_core_diff["modified"]]
-        for sname in ALL_PIPELINE_SKILLS:
+        for sname in PUBLIC_ENTRY_SKILLS:
             src_s = SRC_PIPELINE / "skills" / sname
             if not src_s.is_dir():
                 continue
@@ -484,9 +504,24 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
                 adapt_md_project_root=sa_eff_proj,
                 agent_name=agent_name,
                 python_cli=py_md_cli,
+                rewrite_private_skill_links=True,
             )
             added.extend(f"skills/{sname}/{x}" for x in sd["added"])
             modified.extend(f"skills/{sname}/{x}" for x in sd["modified"])
+        if agent_name == "codex":
+            oai_path = skills_root / "ra-task-flow" / "agents" / "openai.yaml"
+            if not oai_path.is_file():
+                added.append("skills/ra-task-flow/agents/openai.yaml")
+            else:
+                try:
+                    actual_oai = oai_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+                except OSError:
+                    actual_oai = ""
+                if actual_oai != CODEX_ENTRY_OPENAI_YAML:
+                    modified.append("skills/ra-task-flow/agents/openai.yaml")
+        polluted = _find_legacy_polluted_skills(skills_root)
+        for sname in polluted:
+            modified.append(f"skills/{sname} (legacy-prune)")
         changed = sorted(set(added + modified))
         return {
             "installed": True,
@@ -495,6 +530,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
             "added": sorted(set(added))[:30],
             "modified": sorted(set(modified))[:30],
             "changed_files": changed[:30],
+            "legacy_polluted_skills": polluted,
         }
 
     codex_diff = _non_agy_agent_diff("codex", home / ".codex" / "skills")
@@ -677,6 +713,44 @@ def _render_template(tmpl_path: Path, target_path: Path, variables: Dict[str, st
         target_path.write_text(text, encoding="utf-8", newline="\n")
 
 
+def _is_ra_pipeline_owned_skill_dir(skill_dir: Path, sname: str) -> bool:
+    """Return True iff `skill_dir` is a skill directory previously installed by ra-task-pipeline."""
+    if not skill_dir.is_dir():
+        return False
+    sm = skill_dir / "SKILL.md"
+    if not sm.is_file():
+        return False
+    try:
+        txt = sm.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    m = re.match(r"^---\r?\n(.*?)\r?\n---", txt, re.S)
+    if not m:
+        return False
+    fm = m.group(1)
+    if not re.search(rf"(?m)^name:\s*['\"]?{re.escape(sname)}['\"]?\s*$", fm):
+        return False
+    if sname == "zero-svn-delivery":
+        return "Prepare, list, and verify Zero production-task SVN commits" in txt and "Puerts" in txt
+    return (".ra-task-pipeline" in txt) or ("ra-task-pipeline" in txt)
+
+
+def _find_legacy_polluted_skills(skills_root: Path) -> List[str]:
+    """Find legacy flat ra-task-pipeline private sub-skills still sitting in a global skills dir."""
+    if not skills_root.is_dir():
+        return []
+    return [sname for sname in PRIVATE_PIPELINE_SKILLS if _is_ra_pipeline_owned_skill_dir(skills_root / sname, sname)]
+
+
+def _prune_legacy_polluted_skills(skills_root: Path, *, dry_run: bool = False) -> List[str]:
+    """Safely remove legacy flat ra-task-pipeline sub-skills from `skills_root` (never touches unrelated user skills)."""
+    found = _find_legacy_polluted_skills(skills_root)
+    if not dry_run:
+        for sname in found:
+            shutil.rmtree(skills_root / sname, ignore_errors=False)
+    return found
+
+
 def _adapt_markdown_paths(
     text: str,
     *,
@@ -685,9 +759,12 @@ def _adapt_markdown_paths(
     agent_name: str = "agy",
     rel_posix: str = "",
     python_cli: str = "py -3",
+    rewrite_private_skill_links: bool = False,
 ) -> str:
     default_agy_root = r"$env:USERPROFILE\.gemini\config\plugins\ra-task-pipeline"
     core_str = str(core_root).replace(str(Path.home()), "$env:USERPROFILE")
+    core_skills_ps = f"{core_str}\\skills"
+    core_skills_uri = f"file:///{(core_root / 'skills').as_posix().lstrip('/')}"
     if ".gemini" not in core_root.parts:
         # Point non-AGY skill docs directly to the installed standalone core directory
         text = text.replace(default_agy_root, core_str)
@@ -711,17 +788,24 @@ def _adapt_markdown_paths(
             if is_named_agent
             else f"（支持多 Agent 独立接入：每个 Agent 各自维护 `{core_str}\\agent_bridges\\<agent>.py`，互不覆盖）"
         )
+        single_entry_line = (
+            f"> - **单一显式入口防污染架构**：仅本入口技能 `ra-task-flow` 注册到全局技能目录（不污染其他工程技能池）；其余 7 个内部子技能私有存放在 `{core_skills_ps}\\<skill>\\SKILL.md`（`jira-ra-ops`、`jenkins-ra-ops`、`feishu-content-reader`、`agent-bugfix-verification`、`agent-feature-verification`、`ra-coordinator-control`、`zero-svn-delivery`），各阶段按需直接按路径读取即可（协调器控制与桥接自检手册见 `{core_skills_ps}\\ra-coordinator-control\\SKILL.md`）。\n"
+            if rewrite_private_skill_links
+            else ""
+        )
         if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
             if agent_name == "codex":
                 standalone_banner = (
                     "\n> **Codex 桌面版运行与内置会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                    f"{single_entry_line}"
                     "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程，首次 `ra_coord.py register/acquire` 会自动在当前桌面会话环境下懒拉起（或刷新接管）后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
-                    f"> - **已内置预置 Codex 桌面版桥接** `{bridge_full}`（`AGENT_BRIDGE_CONTRACT.md` 位于 `{contract_full}`）：在 Codex 桌面会话内执行时自动通过内置 Desktop MCP 解锁全部 6/6 能力（状态查询、列表、IDLE 根线程投递、保底大脑创建、安全归档、增量日志巡检），并支持原生子 Agent 单命令等租（`py -3 \"{bridge_full}\" acquire ...`，详见 `coordinator-protocol.md`）；\n"
+                    f"> - **已内置预置 Codex 桌面版桥接** `{bridge_full}`（`AGENT_BRIDGE_CONTRACT.md` 位于 `{contract_full}`）：在 Codex 桌面会话内执行时自动通过内置 Desktop MCP 解锁全部 6/6 能力（状态查询、列表、IDLE 根线程投递、保底大脑创建、安全归档、增量日志巡检），并支持原生子 Agent 单命令等租（`py -3 \"{bridge_full}\" acquire ...`，详见 `{core_skills_ps}\\ra-coordinator-control\\references\\coordinator-protocol.md`）；\n"
                     "> - 注册、接管和同步任务时会自动读取 `$env:CODEX_THREAD_ID`（也可显式传 `--agent codex --conv-id $env:CODEX_THREAD_ID`）；可随时运行 `py -3 $COORD bridge-status --agent codex` / `bridge-test --agent codex` 自检。\n"
                 )
             else:
                 standalone_banner = (
                     "\n> **通用 Agent 运行与独立会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                    f"{single_entry_line}"
                     "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
                     f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `{bridge_full}` 接入{agent_env_tip}（契约见 `{contract_full}`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
                     f"> - 可随时运行 `py -3 $COORD bridge-status{agent_flag}` / `bridge-test{agent_flag}` 查看或自检本机已补全的会话桥接能力。\n"
@@ -738,7 +822,8 @@ def _adapt_markdown_paths(
                 lambda _m: coord_repl,
                 text,
             )
-        elif agent_name == "codex" and (rel_low.endswith("coordinator-protocol.md")):
+        elif agent_name in ("codex", "standalone") and (rel_low.endswith("coordinator-protocol.md")):
+            codex_bridge_full = f"{core_str}\\agent_bridges\\codex.py"
             eff_proj_disp = norm_proj or r"C:\Zero"
             reg_marker = "## 1. 任务登记与复用规则（独立调用 vs 流水线调用）"
             codex_reg_note = (
@@ -754,7 +839,7 @@ def _adapt_markdown_paths(
                 "### Codex 桌面版原生子 Agent 的申请与等待\n\n"
                 f"通过 `spawn_agent` 创建的子 Agent 由父会话管理。桌面应用无法直接唤醒已结束轮次的子 Agent。子 Agent 在 `{eff_proj_disp}` 运行以下**单条命令**替代标准序列第 1 步，按实际需求选租约级别。\n\n"
                 "```powershell\n"
-                f"$bridge = \"{bridge_full}\"\n"
+                f"$bridge = \"{codex_bridge_full}\"\n"
                 "py -3 $bridge acquire --task-id \"<slug>\" --mode PIE_EXCLUSIVE --purpose \"before 复现取证\"\n"
                 "```\n\n"
                 "- 桥接委托 `ra_coord.py acquire` 申请一次。入队后在原命令中等待，**保持本轮和该进程运行**。工具返回 `session_id` 时，在同一个 `functions.exec` 脚本内循环等待该进程退出，使用 `tools.write_stdin` 传空 `chars` 并设置长等待时间。若外层脚本挂起，用 `functions.wait` 继续等待。避免模型轮询看板、重复申请和提前进入 IDLE。\n"
@@ -765,6 +850,58 @@ def _adapt_markdown_paths(
             )
             if seq_marker in text and "### Codex 桌面版原生子 Agent 的申请与等待" not in text:
                 text = text.replace(seq_marker, codex_subagent_sec, 1)
+
+    if rewrite_private_skill_links:
+        # Rewrite relative cross-skill links & bare private sub-skill mentions in the single exposed entry skill
+        # so they resolve directly to `<core_root>/skills/<sub-skill>/...` without needing global skill registration.
+        private_pat = "|".join(re.escape(s) for s in PRIVATE_PIPELINE_SKILLS)
+        text = re.sub(
+            rf"\]\((?:\.\./)+((?:{private_pat})/[^)]+)\)",
+            lambda m: f"]({core_skills_uri}/{m.group(1)})",
+            text,
+        )
+        pipe_var_line = f'$PIPE  = "{core_str}\\scripts"'
+        if pipe_var_line in text and "$SKILLS =" not in text:
+            text = text.replace(pipe_var_line, f'{pipe_var_line}\n$SKILLS = "{core_skills_ps}"', 1)
+        text = text.replace(
+            "读取并遵循同插件内 `jira-ra-ops` Skill：",
+            f"读取并遵循私有子技能 [jira-ra-ops]({core_skills_uri}/jira-ra-ops/SKILL.md)（`{core_skills_ps}\\jira-ra-ops\\SKILL.md`）：",
+        )
+        text = text.replace(
+            "读取并遵循同插件内 `feishu-content-reader` Skill，",
+            f"读取并遵循私有子技能 [feishu-content-reader]({core_skills_uri}/feishu-content-reader/SKILL.md)（`{core_skills_ps}\\feishu-content-reader\\SKILL.md`），",
+        )
+        text = text.replace(
+            "按 `jira-ra-ops` 拉取实时",
+            f"按 [jira-ra-ops]({core_skills_uri}/jira-ra-ops/SKILL.md) 拉取实时",
+        )
+        text = text.replace(
+            "按 `jenkins-ra-ops` 执行",
+            f"按 [jenkins-ra-ops]({core_skills_uri}/jenkins-ra-ops/SKILL.md) 执行",
+        )
+        text = text.replace(
+            "按 `jenkins-ra-ops` 用",
+            f"按 [jenkins-ra-ops]({core_skills_uri}/jenkins-ra-ops/SKILL.md) 用",
+        )
+        text = text.replace(
+            "读取并严格按 `jira-ra-ops` Skill 执行：",
+            f"读取并严格按私有子技能 [jira-ra-ops]({core_skills_uri}/jira-ra-ops/SKILL.md)（`{core_skills_ps}\\jira-ra-ops\\SKILL.md`）执行：",
+        )
+        if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
+            # Rewrite bare sub-skill tokens inside the routing table rows only (never frontmatter or banner prose)
+            fm_m = re.match(r"^(---\r?\n.*?\r?\n---\r?\n)(.*)$", text, re.S)
+            if fm_m:
+                head_fm, body = fm_m.group(1), fm_m.group(2)
+                out_lines: List[str] = []
+                for ln in body.splitlines(keepends=True):
+                    if ln.startswith("|"):
+                        for sname in ("jira-ra-ops", "feishu-content-reader", "jenkins-ra-ops", "ra-coordinator-control"):
+                            ln = ln.replace(f"| `{sname}` |", f"| [{sname}]({core_skills_uri}/{sname}/SKILL.md) |")
+                            ln = ln.replace(f"| `{sname}`、`", f"| [{sname}]({core_skills_uri}/{sname}/SKILL.md)、`")
+                            ln = ln.replace(f"、`{sname}` |", f"、[{sname}]({core_skills_uri}/{sname}/SKILL.md) |")
+                            ln = ln.replace(f"、`{sname}`、", f"、[{sname}]({core_skills_uri}/{sname}/SKILL.md)、")
+                    out_lines.append(ln)
+                text = head_fm + "".join(out_lines)
 
     # When running on isolated private Python (or system Python without `py.exe`), rewrite `py -3 ` invocations in all Markdown docs
     eff_py = (python_cli or "py -3").strip()
@@ -854,6 +991,7 @@ def _compute_sync_diff(
     adapt_md_project_root: str = "",
     agent_name: str = "agy",
     python_cli: str = "py -3",
+    rewrite_private_skill_links: bool = False,
 ) -> Dict[str, Any]:
     """Compare repo source files against installed destination using identical exclusion/adaptation rules."""
     if not dst.is_dir():
@@ -881,6 +1019,7 @@ def _compute_sync_diff(
                     agent_name=agent_name,
                     rel_posix=rel,
                     python_cli=python_cli,
+                    rewrite_private_skill_links=rewrite_private_skill_links,
                 ).replace("\r\n", "\n")
                 actual = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
                 if expected != actual:
@@ -913,6 +1052,7 @@ def _sync_tree(
     adapt_md_project_root: str = "",
     agent_name: str = "agy",
     python_cli: str = "py -3",
+    rewrite_private_skill_links: bool = False,
 ) -> int:
     count = 0
     for p in sorted(src.rglob("*")):
@@ -938,6 +1078,7 @@ def _sync_tree(
                         agent_name=agent_name,
                         rel_posix=rel,
                         python_cli=python_cli,
+                        rewrite_private_skill_links=rewrite_private_skill_links,
                     )
                     target.write_text(adapted, encoding="utf-8", newline="\n")
                 else:
@@ -1244,7 +1385,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 raise ValueError(f"Custom agent {agent_name!r} requires --skills-dir <path>.")
 
             skills_copied = 0
-            for sname in ALL_PIPELINE_SKILLS:
+            for sname in PUBLIC_ENTRY_SKILLS:
                 src_skill = SRC_PIPELINE / "skills" / sname
                 if src_skill.is_dir():
                     skills_copied += _sync_tree(
@@ -1256,11 +1397,25 @@ def cmd_install(args: argparse.Namespace) -> int:
                         adapt_md_project_root=proj_root,
                         agent_name=agent_name,
                         python_cli=py_md_cli,
+                        rewrite_private_skill_links=True,
                     )
+            codex_policy_written = False
+            if agent_name == "codex":
+                oai_path = skills_root / "ra-task-flow" / "agents" / "openai.yaml"
+                if not dry_run:
+                    oai_path.parent.mkdir(parents=True, exist_ok=True)
+                    oai_path.write_text(CODEX_ENTRY_OPENAI_YAML, encoding="utf-8", newline="\n")
+                skills_copied += 1
+                codex_policy_written = True
+            pruned_legacy = _prune_legacy_polluted_skills(skills_root, dry_run=dry_run)
             actions.append(
                 {
                     "target": f"{agent_name}:skills",
                     "dest": str(skills_root),
+                    "exposed_skills": list(PUBLIC_ENTRY_SKILLS),
+                    "private_skills_dir": str(core_dst / "skills"),
+                    "codex_explicit_only_policy": codex_policy_written,
+                    "pruned_legacy_skills": pruned_legacy,
                     "files_synced": skills_copied,
                 }
             )
@@ -1611,6 +1766,42 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             else:
                 _add("standalone_coordinator_daemon", "WARN", f"Standalone DB not initialized yet ({sa_db}); will auto-create on first use.")
 
+        # Codex single-entry skill hygiene check (when Codex installation is present)
+        codex_skills_root = home / ".codex" / "skills"
+        if (codex_skills_root / "ra-task-flow").is_dir() or (standalone_core.is_dir() and (home / ".codex").is_dir()):
+            entry_ok = (codex_skills_root / "ra-task-flow" / "SKILL.md").is_file()
+            oai_file = codex_skills_root / "ra-task-flow" / "agents" / "openai.yaml"
+            oai_ok = False
+            if oai_file.is_file():
+                try:
+                    oai_txt = oai_file.read_text(encoding="utf-8", errors="replace")
+                    oai_ok = "allow_implicit_invocation: false" in oai_txt
+                except OSError:
+                    oai_ok = False
+            missing_priv = [s for s in PRIVATE_PIPELINE_SKILLS if not (standalone_core / "skills" / s / "SKILL.md").is_file()]
+            polluted = _find_legacy_polluted_skills(codex_skills_root)
+            if entry_ok and oai_ok and not missing_priv and not polluted:
+                _add(
+                    "codex_skill_isolation",
+                    "PASS",
+                    f"Single explicit entry ra-task-flow (allow_implicit_invocation: false); {len(PRIVATE_PIPELINE_SKILLS)} private sub-skills isolated in {standalone_core / 'skills'}; 0 polluted global skills",
+                )
+            else:
+                issues = []
+                if not entry_ok:
+                    issues.append("missing ra-task-flow/SKILL.md")
+                if not oai_ok:
+                    issues.append("missing agents/openai.yaml (allow_implicit_invocation: false)")
+                if missing_priv:
+                    issues.append(f"missing private sub-skills: {', '.join(missing_priv)}")
+                if polluted:
+                    issues.append(f"legacy polluted global sub-skills: {', '.join(polluted)}")
+                _add(
+                    "codex_skill_isolation",
+                    "WARN",
+                    "; ".join(issues) + " (run `install.py update --agent codex` to clean & upgrade)",
+                )
+
         if args.live:
             py_exe = _console_python_exe()
             live_env = dict(os.environ)
@@ -1697,8 +1888,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 sroot = home / ".codex" / "skills"
             else:
                 sroot = home / f".{a}" / "skills"
-            for sname in ALL_PIPELINE_SKILLS:
+            for sname in PUBLIC_ENTRY_SKILLS:
                 _rm_dir(sroot / sname)
+            for sname in PRIVATE_PIPELINE_SKILLS:
+                if _is_ra_pipeline_owned_skill_dir(sroot / sname, sname):
+                    _rm_dir(sroot / sname)
             if remaining_non_agy:
                 br_file = core_dst / "agent_bridges" / f"{a}.py"
                 if br_file.is_file():

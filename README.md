@@ -3,7 +3,7 @@
 面向 ProjectRA / Zero 研发团队的一站式 AI 交付工具链，覆盖 **Jira 需求/缺陷拉取与无损附件下载 → 飞书文档/多维表导出 → 多会话 Editor/PIE 三级租约协调与防冲突护栏 → UE PIE 自动化剧本/连续拍屏验证 → Zero SVN 生产交付（含生成桩远端新鲜度核验）→ Jenkins `RA/Editor` 零 Token 后台监护与失败归因 → Jira 去技术化流转与白名单清理**。
 
 - **Antigravity (AGY) 开箱即用**：内置 `AgySessionBridge`（本地 LS RPC），完整支持防卡死自动轻推、保底 Manager 懒拉起与自动退役、空闲自动归档会话、`PreToolUse` 硬护栏，以及可选伴生插件 **`feishu-bridge`**（手机端飞书双向遥控 `/ra` `/jira` `/coord` `/use` `/approve`）。
-- **Codex 桌面版开箱即用 + 面向任意 Agent 的多 Agent 独立可扩展桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），**内置开箱即用的 Codex Desktop 6/6 完整会话桥接预设**（`agent_bridges/codex.py`，桌面会话内运行自动通过内置 Desktop MCP 解锁状态巡检、IDLE 唤醒、保底大脑、安全归档、增量日志监控与原生子 Agent 等租，首次在桌面内注册/申请租约时自动同步守护进程管道上下文）；同时保留 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 6 项意图契约供其他任意 Agent 通过 `--skills-dir` + `agent_bridges/<agent>.py` 独立接入，升级永不覆盖个人修改。
+- **Codex 桌面版开箱即用 + 零污染单一显式入口 + 多 Agent 独立桥接层**：绝不污染 `C:\Zero\.agents\skills\` SVN，且对非 AGY 全局技能目录**仅暴露单一显式入口 `ra-task-flow`**（Codex 自动附带 `agents/openai.yaml` 的 `allow_implicit_invocation: false` 彻底杜绝跨工程误触发；其余 7 个内部子技能私有隔离在 `%USERPROFILE%\.ra-task-pipeline\skills\` 由流水线按路径读取，升级自动清理旧版平铺子技能）；**内置开箱即用的 Codex Desktop 6/6 完整会话桥接预设**（`agent_bridges/codex.py`，桌面会话内运行自动通过内置 Desktop MCP 解锁状态巡检、IDLE 唤醒、保底大脑、安全归档、增量日志监控与原生子 Agent 等租，首次在桌面内注册/申请租约时自动同步守护进程管道上下文）；同时保留 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 6 项意图契约供其他任意 Agent 通过 `--skills-dir` + `agent_bridges/<agent>.py` 独立接入，升级永不覆盖个人修改。
 
 ---
 
@@ -47,7 +47,7 @@ py -3 install.py install --agent agy --feishu-mode bridge --bridge-profile "agy-
 # AGY 或非 AGY 纯本地无飞书模式
 py -3 install.py install --agent auto --feishu-mode none
 
-# Codex（安装全局 Skills + 专属 agent_bridges/codex.py + 可选 standalone 守护进程）
+# Codex（仅暴露单一显式入口 ~/.codex/skills/ra-task-flow + 专属 agent_bridges/codex.py + 可选 standalone 守护进程）
 py -3 install.py install --agent codex --feishu-mode notify --with-standalone-daemon
 
 # 3. 体检核验（加 --live 顺带实测 Jira/Jenkins whoami）

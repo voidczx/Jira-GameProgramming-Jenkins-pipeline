@@ -731,7 +731,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             else "并顺带询问是否确认在流转完成后清理临时工作区"
         )
         next_instruction = (
-            "1) **立即执行只读 Jira Preflight**（若本任务关联有效 Jira 单号）：先阅读 `jira-ra-ops` Skill 并运行下方只读查询拉取实时 `transitions` 与 `transitions.fields`；\n"
+            f"1) **立即执行只读 Jira Preflight**（若本任务关联有效 Jira 单号）：先阅读 `{sv['SKILL_DIR']}\\jira-ra-ops\\SKILL.md` 并运行下方只读查询拉取实时 `transitions` 与 `transitions.fields`；\n"
             f"2) 按 `jira-ra-ops` 规范**自主挑选最合适的流转按钮与必填原因字段**，{comment_style}；\n"
             f"3) 将打板核验结论 + 预填 Jira 流转预览（原因与评论全文，供一键审核）一并呈现给用户，{close_ask}，随后**直接结束本轮等待用户确认**；获批后再读取 `phase-5-closeout-and-cleanup.md` 执行收尾。"
         )

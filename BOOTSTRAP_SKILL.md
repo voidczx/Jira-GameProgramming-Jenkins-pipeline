@@ -42,7 +42,7 @@ py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode n
 # 示例 B：AGY + 飞书双向遥控（独立 Bot profile）
 py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode bridge --bridge-profile "<bot_profile>" --owner-open-id "<ou_xxx>"
 
-# 示例 C：Codex（安装全局 Skills + 独立守护进程 + 专属 agent_bridges/codex.py）
+# 示例 C：Codex（仅暴露单一显式入口 ra-task-flow 防技能池污染 + 独立守护进程 + 专属 agent_bridges/codex.py）
 py -3 install.py install --agent codex --project-root "<ZeroRoot>" --feishu-mode notify --with-standalone-daemon
 
 # 示例 D：Codex 纯本地无飞书
