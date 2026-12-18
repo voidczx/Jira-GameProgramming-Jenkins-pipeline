@@ -469,7 +469,7 @@ GUI_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <!-- Non-AGY Standalone Daemon & Hook Section (coupled to claude/codex/trae selection) -->
       <div id="sec-non-agy" class="subcard hidden">
         <h3>🛡️ 非 AGY 专属配置：独立看门狗守护进程 &amp; 全局 Skills</h3>
-        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，在 <code>%USERPROFILE%\.ra-task-pipeline\</code> 生成永不被升级覆盖的 <code>agent_bridge.py</code> 会话桥接骨架（供目标 Agent 按 <code>AGENT_BRIDGE_CONTRACT.md</code> 自行补全能力）以及 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。</div>
+        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，在 <code>%USERPROFILE%\.ra-task-pipeline\agent_bridges\</code> 为每个选中的非 AGY Agent 独立生成永不被升级覆盖的 <code>&lt;agent&gt;.py</code> 会话桥接骨架（如 <code>claude.py</code>、<code>codex.py</code>、<code>trae.py</code>，互不覆盖，按 <code>AGENT_BRIDGE_CONTRACT.md</code> 各自补全能力）以及 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。</div>
         <div class="grid-2">
           <div>
             <label class="check" id="wrap-claude-hook">

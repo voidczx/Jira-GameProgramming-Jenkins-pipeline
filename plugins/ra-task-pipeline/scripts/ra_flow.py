@@ -26,7 +26,7 @@ for p in (SCRIPT_DIR, COORDINATOR_DIR):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from agent_bridge import build_session_bridge  # noqa: E402
+from agent_bridge import build_session_bridge, detect_agent_kind, normalize_agent_kind  # noqa: E402
 from ag_runtime import cleanup_idle_agent_editors  # noqa: E402
 from common import (  # noqa: E402
     DEFAULT_BRIDGE_DB,
@@ -117,6 +117,7 @@ def _sync_coordinator_task(
     summary: str,
     note: str = "",
     feishu_handled: bool = True,
+    agent_kind: str = "",
 ) -> Dict[str, Any]:
     board = store.get_board(include_closed=True)
     exists = any(t.get("task_id") == task_id for t in (board.get("tasks") or []))
@@ -135,6 +136,7 @@ def _sync_coordinator_task(
             phase=phase,
             takeover=True,
             feishu_handled=feishu_handled,
+            agent_kind=agent_kind,
         )
     return store.update_task_phase(
         task_id=task_id,
@@ -368,6 +370,14 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     task_type = str(st.get("task_type") or "bug")
     jira_key = str((st.get("jira") or {}).get("key") or task_id)
     conv_id = _resolve_conv_id(args, st)
+    agent_kind = (
+        normalize_agent_kind(getattr(args, "agent", ""))
+        or normalize_agent_kind(str(st.get("agent_kind") or ""))
+        or detect_agent_kind("", cfg)
+    )
+    if agent_kind and not st.get("agent_kind"):
+        st["agent_kind"] = agent_kind
+    bridge_hint_file = f"agent_bridges/{agent_kind}.py" if (agent_kind and agent_kind not in ("agy", "default")) else "agent_bridges/<agent>.py"
     summary = (args.summary or "").strip()
     detail = (args.detail or "").strip()
     dry_run = bool(getattr(args, "dry_run", False))
@@ -519,10 +529,16 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         }
         build_cfg_str = str(cfg.get("ue_build_config") or "").strip()
         build_label = f"{build_cfg_str} 编译" if build_cfg_str else "项目 C++ 编译"
-        is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT)
-        can_wake = is_agy_mode or bridge.supports("send_message")
-        queue_hint = "协调器内置防饿死排队与自动唤醒，正常排队即可" if can_wake else "协调器提供原子锁与排队晋升通知（补全 agent_bridge.py `send_message` 后可自动唤醒）"
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT, agent_kind=agent_kind)
+        is_agy_target = (agent_kind == "agy") or (
+            (not agent_kind) and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy" and bridge.driver_name == "agy"
+        )
+        can_wake = is_agy_target or bridge.supports("send_message")
+        queue_hint = (
+            "协调器内置防饿死排队与自动唤醒，正常排队即可"
+            if can_wake
+            else f"协调器提供原子锁与排队晋升通知（补全 `{bridge_hint_file}` 的 `send_message` 后可自动唤醒）"
+        )
         next_instruction = (
             f"1) 如涉及项目 C++ 修改、{build_label}或停编辑器，直接申请 `ra_coord.py acquire --mode EXCLUSIVE_SHUTDOWN_BUILD`（{queue_hint}）；\n"
             "2) 如需跑 PIE 复验，申请 `ra_coord.py acquire --mode PIE_EXCLUSIVE`；\n"
@@ -679,9 +695,11 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         svn_rev = (st.get("svn") or {}).get("revision")
         rev_tag = f"（r{svn_rev}）" if svn_rev else ""
         eff_summary = summary or f"Jenkins RA/Editor 打板校验完成{rev_tag}，待用户验收与审核 Jira 流转草案"
-        is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT)
-        can_archive = is_agy_mode or bridge.supports("archive_session")
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT, agent_kind=agent_kind)
+        is_agy_target = (agent_kind == "agy") or (
+            (not agent_kind) and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy" and bridge.driver_name == "agy"
+        )
+        can_archive = is_agy_target or bridge.supports("archive_session")
         close_tail = "清理临时工作区及归档会话。" if can_archive else "清理临时工作区。"
         notify_spec = {
             "level": "MILESTONE",
@@ -769,12 +787,15 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             hist_step = f"1) 如有源码改动，将根因与修改说明留档至 `{arch_path}`；\n"
         else:
             hist_step = "1) 如有值得沉淀的根因与修改说明，确认关键结论已完整留存（可按项目 `.agents/records/` 规范留档，或在个人 `config.json` 配置 `archive_doc_dir`）；\n"
-        is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT, agent_kind=agent_kind)
+        is_agy_target = (agent_kind == "agy") or (
+            (not agent_kind) and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy" and bridge.driver_name == "agy"
+        )
+        can_archive = is_agy_target or bridge.supports("archive_session")
         archive_hint = (
             "3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查，随后按用户二次确认执行 `ra_coord.py archive-session` 归档本会话。"
             if can_archive
-            else "3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查即可收口（若已在 `agent_bridge.py` 补全 `archive_session` 可自动解锁会话归档）。"
+            else f"3) 上报 `--code CLOSEOUT_DONE` 注销协调器任务并做最终 `svn status` 检查即可收口（若已在 `{bridge_hint_file}` 补全 `archive_session` 可自动解锁会话归档）。"
         )
         next_instruction = (
             hist_step
@@ -798,8 +819,11 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "skip_if_watched": False,
         }
         proj_root = str(cfg.get("project_root") or st.get("project_root") or r"C:\Zero")
-        is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT, agent_kind=agent_kind)
+        is_agy_target = (agent_kind == "agy") or (
+            (not agent_kind) and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy" and bridge.driver_name == "agy"
+        )
+        can_archive = is_agy_target or bridge.supports("archive_session")
         archive_cmd = (
             f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"任务完成并经用户确认归档\""
         )
@@ -813,7 +837,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         else:
             next_instruction = (
                 f"1) 运行一次轻量 `svn status` 确认 `{proj_root}` 无临时目录或测试桩残留；\n"
-                "2) 向用户总结收尾结果即可完成本任务（如需支持自动归档，可按 `AGENT_BRIDGE_CONTRACT.md` 补全本地 `agent_bridge.py` 的 `archive_session`）。"
+                f"2) 向用户总结收尾结果即可完成本任务（如需支持自动归档，可按 `AGENT_BRIDGE_CONTRACT.md` 补全 `{bridge_hint_file}` 的 `archive_session`）。"
             )
             next_commands = []
 
@@ -834,8 +858,11 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "dedup_key": f"flow:{task_id}:TASK_ABORTED:{seq}",
             "skip_if_watched": False,
         }
-        is_agy = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
-        can_archive = is_agy or build_session_bridge(cfg, core_root=PLUGIN_ROOT).supports("archive_session")
+        bridge = build_session_bridge(cfg, core_root=PLUGIN_ROOT, agent_kind=agent_kind)
+        is_agy_target = (agent_kind == "agy") or (
+            (not agent_kind) and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy" and bridge.driver_name == "agy"
+        )
+        can_archive = is_agy_target or bridge.supports("archive_session")
         archive_cmd = (
             f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"用户声明任务终止并确认归档\""
         )
@@ -918,6 +945,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 summary=eff_summary,
                 note=f"[{code}] {detail}".strip(),
                 feishu_handled=feishu_handled_by_flow,
+                agent_kind=agent_kind,
             )
             actions_taken.append(f"coord_synced:{target_phase}" if coord_res.get("ok") else "coord_sync_skipped")
 
@@ -929,6 +957,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         "jira_key": jira_key,
         "phase": target_phase,
         "conv_id": conv_id,
+        "agent_kind": agent_kind,
         "actions_taken": actions_taken,
         "gate_warnings": gate_warnings,
         "feishu": feishu_res,
@@ -1002,6 +1031,7 @@ def build_parser() -> argparse.ArgumentParser:
         pc.add_argument("--keep-editor", action="store_true", help="Do not auto-close idle agent-owned Editors on CLOSEOUT_DONE")
         pc.add_argument("--expect-ask-question", action="store_true", help="Pass --skip-if-watched when Worker immediately follows with ask_question")
         pc.add_argument("--conv-id", default="")
+        pc.add_argument("--agent", default="", help="Optional host Agent kind (e.g. agy, codex, claude, trae; auto-detected if omitted)")
         # Test-harness only: agents MUST NOT pass --no-notify unless the user explicitly asks to mute Feishu;
         # whether Feishu notifications are enabled is controlled by config.json `feishu_notify_enabled`.
         pc.add_argument("--no-notify", action="store_true", help=argparse.SUPPRESS)

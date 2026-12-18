@@ -216,12 +216,28 @@ def _fmt_ts(ts: Any) -> str:
 def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = False, events_limit: int = 20) -> Dict[str, Any]:
     db_path = Path(target["db_path"])
     if not db_path.is_file():
+        bridges_live: Dict[str, Any] = {}
+        primary_live: Dict[str, Any] = {}
+        try:
+            from agent_bridge import build_bridge_router  # noqa: E402
+
+            cfg_p = Path(str(target.get("config_path") or ""))
+            t_cfg = _read_raw_config_file(cfg_p) if cfg_p.is_file() else {}
+            t_cfg.setdefault("coordinator_mode", str(target.get("mode_hint") or "standalone"))
+            core_r = Path(str(target.get("ra_coord_py") or "")).resolve().parent.parent
+            rtr = build_bridge_router(t_cfg, core_root=core_r)
+            bridges_live = rtr.all_statuses()
+            primary_live = rtr.primary_status()
+        except Exception:
+            pass
         return {
             "ok": True,
             "initialized": False,
             "target": target,
             "daemon": {"alive": False, "pid": 0, "mode": target.get("mode_hint") or "standalone", "last_heartbeat_age_sec": None},
-            "manager": {"active_conv_id": "", "spawned_at": 0},
+            "bridge": primary_live,
+            "bridges": bridges_live,
+            "manager": {"active_conv_id": "", "agent_kind": "", "spawned_at": 0},
             "editors": [],
             "active_leases": [],
             "lease_queue": [],
@@ -272,7 +288,17 @@ def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = 
                 pass
             break
 
-    # Read cached Agent Session Bridge status (or probe live if daemon hasn't cached yet)
+    # Read cached per-Agent Session Bridges status (or probe live if daemon hasn't cached yet)
+    bridges_status: Dict[str, Any] = {}
+    raw_all_bs = store.get_kv("agent_bridges_status", "")
+    if raw_all_bs:
+        try:
+            parsed_all = json.loads(raw_all_bs)
+            if isinstance(parsed_all, dict):
+                bridges_status = parsed_all
+        except ValueError:
+            pass
+
     bridge_status: Dict[str, Any] = {}
     raw_bs = store.get_kv("agent_bridge_status", "")
     if raw_bs:
@@ -282,17 +308,22 @@ def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = 
                 bridge_status = parsed_bs
         except ValueError:
             pass
-    if not bridge_status:
+
+    if not bridges_status or not bridge_status:
         try:
-            from agent_bridge import build_session_bridge  # noqa: E402
+            from agent_bridge import build_bridge_router  # noqa: E402
 
             cfg_p = Path(str(target.get("config_path") or ""))
-            t_cfg = _read_json_raw(cfg_p) if cfg_p.is_file() else {}
+            t_cfg = _read_raw_config_file(cfg_p) if cfg_p.is_file() else {}
             t_cfg.setdefault("coordinator_mode", mode)
             core_r = Path(str(target.get("ra_coord_py") or "")).resolve().parent.parent
-            bridge_status = build_session_bridge(t_cfg, core_root=core_r).status_summary()
+            rtr = build_bridge_router(t_cfg, core_root=core_r)
+            if not bridges_status:
+                bridges_status = rtr.all_statuses()
+            if not bridge_status:
+                bridge_status = rtr.primary_status()
         except Exception:
-            bridge_status = {}
+            pass
 
     return {
         "ok": True,
@@ -306,6 +337,7 @@ def read_coordinator_snapshot(target: Dict[str, Any], *, include_closed: bool = 
             "last_heartbeat_age_sec": d.get("last_heartbeat_age_sec"),
         },
         "bridge": bridge_status,
+        "bridges": bridges_status,
         "manager": board.get("manager") or {},
         "editors": board.get("editors") or [],
         "active_leases": leases,
@@ -468,7 +500,7 @@ MONITOR_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div><span class="muted">PID:</span> <code id="d-pid">-</code> &nbsp; <span class="muted">心跳延迟:</span> <code id="d-hb">-</code> &nbsp; <span class="muted">DB:</span> <code id="d-db">-</code></div>
       <div id="d-mgr" class="muted"></div>
     </div>
-    <div id="bridge-bar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"></div>
+    <div id="bridge-bar" style="display:flex;flex-direction:column;gap:6px;"></div>
   </div>
   <div class="grid-2">
     <div class="card">
@@ -548,12 +580,17 @@ function renderSnapshot(data) {
   document.getElementById("d-hb").textContent = d.last_heartbeat_age_sec != null ? (d.last_heartbeat_age_sec + "s") : "-";
   document.getElementById("d-db").textContent = (data.target && data.target.db_path) || "-";
   const mgr = data.manager || {};
-  const br = data.bridge || {};
-  const bcaps = br.capabilities || {};
-  const canMgr = !!(bcaps.create_session && bcaps.send_message) || d.mode === "agy";
+  const brMap = (data.bridges && Object.keys(data.bridges).length)
+    ? data.bridges
+    : (data.bridge && data.bridge.driver ? {default: data.bridge} : {});
+  const brEntries = Object.entries(brMap);
+  const canMgr = d.mode === "agy" || brEntries.some(([, b]) => !!(b && b.capabilities && b.capabilities.create_session && b.capabilities.send_message));
+  const mgrTag = mgr.active_conv_id
+    ? (mgr.active_conv_id.slice(0, 8) + (mgr.agent_kind ? ` (${mgr.agent_kind})` : ""))
+    : "IDLE/未唤醒";
   document.getElementById("d-mgr").textContent = canMgr
-    ? ("保底大脑: " + (mgr.active_conv_id ? mgr.active_conv_id.slice(0, 8) : "IDLE/未唤醒"))
-    : "保底大脑未接入（按 AGENT_BRIDGE_CONTRACT.md 补全 agent_bridge.py 后自动启用，当前异常直转飞书/看板）";
+    ? ("保底大脑: " + mgrTag)
+    : "保底大脑未接入（按 AGENT_BRIDGE_CONTRACT.md 补全任一 agent_bridges/<agent>.py 后自动启用，当前异常直转飞书/看板）";
 
   const capOrder = [
     ["inspect_session", "inspect"],
@@ -563,13 +600,17 @@ function renderSnapshot(data) {
     ["archive_session", "archive"],
     ["read_transcript_delta", "transcript"],
   ];
-  const brDriver = br.driver ? `${br.driver}${br.agent && br.agent !== br.driver ? "/" + br.agent : ""}` : "-";
-  const brPills = capOrder.map(([k, lbl]) => {
-    const on = !!bcaps[k];
-    return `<span class="pill ${on ? "ok" : "off"}" title="${esc(k)}: ${on ? "已实现" : "未实现(降级提醒)"}">${on ? "✓" : "○"} ${esc(lbl)}</span>`;
-  }).join("");
-  document.getElementById("bridge-bar").innerHTML =
-    `<span class="muted">🔌 Agent Bridge (<code>${esc(brDriver)}</code>${br.live_steer ? " · live-steer" : ""}):</span> ${brPills}`;
+  document.getElementById("bridge-bar").innerHTML = brEntries.length
+    ? brEntries.map(([name, b]) => {
+        const bcaps = (b && b.capabilities) || {};
+        const drv = b && b.driver ? b.driver : "-";
+        const brPills = capOrder.map(([k, lbl]) => {
+          const on = !!bcaps[k];
+          return `<span class="pill ${on ? "ok" : "off"}" title="${esc(k)}: ${on ? "已实现" : "未实现(降级提醒)"}">${on ? "✓" : "○"} ${esc(lbl)}</span>`;
+        }).join(" ");
+        return `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"><span class="muted">🔌 <code>${esc(name)}</code> (${esc(drv)}${b && b.live_steer ? " · live-steer" : ""}):</span> ${brPills}</div>`;
+      }).join("")
+    : `<div class="muted">🔌 Agent Bridge: 尚未注册桥接器（按 AGENT_BRIDGE_CONTRACT.md 在 agent_bridges/&lt;agent&gt;.py 添加）</div>`;
 
   const isAgy = (data.target && data.target.mode_hint === "agy");
   document.getElementById("btn-start").disabled = isAgy && d.alive;
@@ -609,7 +650,7 @@ function renderSnapshot(data) {
     ? `<table><tr><th>状态</th><th>阶段</th><th>任务 / Jira</th><th>拟改文件</th><th>概况</th></tr>` +
       tasks.map(t => {
         const edits = (t.files || []).filter(f => f.intent === "edit").map(f => f.rel_path);
-        return `<tr><td><span class="pill ${t.status==='ACTIVE'?'ok':'warn'}">${esc(t.status)}</span></td><td><code>${esc(t.phase)}</code></td><td><strong>${esc(t.task_id)}</strong><div class="muted">${esc(t.jira_key||"-")}</div></td><td>${edits.length ? edits.slice(0,3).map(x=>`<code>${esc(x)}</code>`).join("<br>") + (edits.length>3?` (+${edits.length-3})`:"") : "-"}</td><td>${esc(t.summary||"")}</td></tr>`;
+        return `<tr><td><span class="pill ${t.status==='ACTIVE'?'ok':'warn'}">${esc(t.status)}</span></td><td><code>${esc(t.phase)}</code></td><td><strong>${esc(t.task_id)}</strong>${t.agent_kind ? ` <span class="pill info">${esc(t.agent_kind)}</span>` : ""}<div class="muted">${esc(t.jira_key||"-")}</div></td><td>${edits.length ? edits.slice(0,3).map(x=>`<code>${esc(x)}</code>`).join("<br>") + (edits.length>3?` (+${edits.length-3})`:"") : "-"}</td><td>${esc(t.summary||"")}</td></tr>`;
       }).join("") + `</table>`
     : `<div class="muted">当前无活跃任务</div>`;
 

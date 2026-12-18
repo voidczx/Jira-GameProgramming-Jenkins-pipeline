@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Local Agent Session Bridge for ra-task-pipeline Coordinator (USER / AGENT OWNED).
+"""Per-Agent Session Bridge for ra-task-pipeline Coordinator (USER / AGENT OWNED).
 
-This file is scaffolded once by `install.py` and NEVER overwritten on updates.
-The Coordinator daemon & CLIs communicate with this script over stdin/stdout JSON
-so ANY AI Agent (Codex, Claude Code, Trae, Cursor, OpenCode, or custom tooling)
-can implement whichever session-control intents its runtime supports — without
-modifying core coordinator code.
+This file is scaffolded per Agent at `<core_root>/agent_bridges/<agent>.py`
+(e.g. `codex.py`, `claude.py`, `trae.py`, or any custom `<agent>.py`) and NEVER
+overwritten on updates. Multiple Agents can coexist on the same machine with
+completely isolated bridges; the Coordinator routes each task by `agent_kind`.
 
-Read `AGENT_BRIDGE_CONTRACT.md` in this directory for the full intent descriptions,
+Read `AGENT_BRIDGE_CONTRACT.md` in `<core_root>` for the full intent descriptions,
 JSON schemas, safety rules, and self-test commands:
-  py -3 scripts/ra_coord.py bridge-status
-  py -3 scripts/ra_coord.py bridge-test --conv-id <your-session-id>
+  py -3 scripts/ra_coord.py bridge-status --agent <your-agent>
+  py -3 scripts/ra_coord.py bridge-test --agent <your-agent> --conv-id <your-session-id>
 
 How to enable an intent:
   1. Implement the corresponding `handle_<action>(req)` function below using your

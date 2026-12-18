@@ -26,7 +26,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from agent_bridge import (
     AgentBridgeError,
     AgentSessionBridge,
-    build_session_bridge,
+    BridgeRouter,
+    build_bridge_router,
 )
 from ag_runtime import (
     AntigravityError,
@@ -107,6 +108,7 @@ class CoordinatorDaemon:
         feishu_alert_fn: Callable[..., bool] = send_feishu_alert,
         clock_fn: Callable[[], float] = now_ts,
         bridge: Optional[AgentSessionBridge] = None,
+        router: Optional[BridgeRouter] = None,
     ):
         self.store = store
         self.ag = ag
@@ -117,7 +119,8 @@ class CoordinatorDaemon:
         self.editor_kill_fn = editor_kill_fn
         self.feishu_alert_fn = feishu_alert_fn
         self.clock_fn = clock_fn
-        self.bridge: AgentSessionBridge = bridge or build_session_bridge(cfg, ag=ag, core_root=PLUGIN_ROOT)
+        self.router: BridgeRouter = router if router is not None else build_bridge_router(cfg, ag=ag, core_root=PLUGIN_ROOT, fixed_bridge=bridge)
+        self.bridge: AgentSessionBridge = self.router.for_agent("")
         self.batch_history_dir = self.data_dir / "batch_history"
         self.batch_history_dir.mkdir(parents=True, exist_ok=True)
 
@@ -260,10 +263,13 @@ class CoordinatorDaemon:
         ]
         ed_str = ", ".join(editors_brief) if editors_brief else "无运行中 Editor"
 
-        can_send = self.bridge.supports("send_message")
-        use_steer = self.bridge.live_steer()
+        task_by_id = {str(t.get("task_id") or ""): t for t in (board.get("tasks") or [])}
         for grant in promoted:
             cid = grant["conv_id"]
+            grant_task = task_by_id.get(str(grant.get("task_id") or ""))
+            br = self.router.for_task(grant_task)
+            can_send = br.supports("send_message")
+            use_steer = br.live_steer()
             woke_via_bridge = False
             if cid and can_send:
                 msg = (
@@ -272,10 +278,10 @@ class CoordinatorDaemon:
                     f"请立即继续执行验证，并在完成后调用 `ra_coord.py release --lease-id {grant['lease_id']}` 归还租约。"
                 )
                 try:
-                    res = self.bridge.send_message(cid, msg, steer=use_steer)
+                    res = br.send_message(cid, msg, steer=use_steer)
                     if res.get("ok") and res.get("delivered", True):
                         woke_via_bridge = True
-                        self.logger.info("Woke waiter %s (%s) with lease %s", grant["task_id"], cid[:8], grant["lease_id"])
+                        self.logger.info("Woke waiter %s (%s) with lease %s via %s", grant["task_id"], cid[:8], grant["lease_id"], br.driver_name)
                 except Exception as ex:
                     self.logger.warning("Failed waking waiter %s (%s): %s", grant["task_id"], cid[:8], ex)
 
@@ -310,13 +316,11 @@ class CoordinatorDaemon:
 
     def _run_watchdog_on_tasks(self) -> Dict[str, int]:
         stats = {"checked": 0, "nudges": 0, "feishu_alerts": 0, "escalations": 0, "revoked": 0}
-        caps = self.bridge.capabilities()
-        can_inspect = bool(caps.get("inspect_session"))
-        can_list = bool(caps.get("list_sessions"))
-        can_delta = bool(caps.get("read_transcript_delta"))
-        can_send = bool(caps.get("send_message"))
-        use_steer = self.bridge.live_steer()
-        if not (can_inspect or can_list or can_delta):
+        if not (
+            self.router.any_supports("inspect_session")
+            or self.router.any_supports("list_sessions")
+            or self.router.any_supports("read_transcript_delta")
+        ):
             return stats
 
         board = self.store.get_board(include_closed=False)
@@ -326,18 +330,26 @@ class CoordinatorDaemon:
         if not tasks and not active_leases_by_conv:
             return stats
 
-        trajs: Dict[str, Any] = {}
-        sessions_by_cid: Dict[str, Dict[str, Any]] = {}
-        if can_list:
-            try:
-                listed = self.bridge.list_sessions(cwd=str(self.cfg.get("project_root") or ""))
-                trajs = dict(listed.get("trajectories") or {})
-                for item in listed.get("sessions") or []:
-                    scid = str(item.get("conv_id") or "").strip()
-                    if scid:
-                        sessions_by_cid[scid] = item
-            except Exception as ex:
-                self.logger.debug("bridge.list_sessions failed: %s", ex)
+        listed_cache: Dict[int, Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]] = {}
+
+        def _get_listed(br: AgentSessionBridge) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+            bid = id(br)
+            if bid in listed_cache:
+                return listed_cache[bid]
+            trajs_map: Dict[str, Any] = {}
+            sess_map: Dict[str, Dict[str, Any]] = {}
+            if br.supports("list_sessions"):
+                try:
+                    listed = br.list_sessions(cwd=str(self.cfg.get("project_root") or ""))
+                    trajs_map = dict(listed.get("trajectories") or {})
+                    for item in listed.get("sessions") or []:
+                        scid = str(item.get("conv_id") or "").strip()
+                        if scid:
+                            sess_map[scid] = item
+                except Exception as ex:
+                    self.logger.debug("bridge.list_sessions failed: %s", ex)
+            listed_cache[bid] = (trajs_map, sess_map)
+            return listed_cache[bid]
 
         now = self.clock_fn()
         idle_lease_sec = self._cfg_int("idle_with_lease_sec", 120)
@@ -356,6 +368,16 @@ class CoordinatorDaemon:
             tid = str(t.get("task_id") or "")
             if not cid:
                 continue
+            br = self.router.for_task(t)
+            caps = br.capabilities()
+            can_inspect = bool(caps.get("inspect_session"))
+            can_list = bool(caps.get("list_sessions"))
+            can_delta = bool(caps.get("read_transcript_delta"))
+            can_send = bool(caps.get("send_message"))
+            use_steer = br.live_steer()
+            if not (can_inspect or can_list or can_delta):
+                continue
+            trajs, sessions_by_cid = _get_listed(br)
             stats["checked"] += 1
 
             archived = False
@@ -363,7 +385,7 @@ class CoordinatorDaemon:
             inspected_waiting: Optional[Dict[str, Any]] = None
             if can_inspect:
                 try:
-                    insp = self.bridge.inspect_session(cid)
+                    insp = br.inspect_session(cid)
                     if insp.get("ok"):
                         archived = bool(insp.get("archived", False))
                         run_state = str(insp.get("run_state") or "IDLE")
@@ -394,7 +416,7 @@ class CoordinatorDaemon:
 
             # Incremental transcript scan
             delta = (
-                self.bridge.scan_transcript_delta(cid, ws["transcript_offset"])
+                br.scan_transcript_delta(cid, ws["transcript_offset"])
                 if can_delta
                 else {
                     "exists": False,
@@ -609,7 +631,7 @@ class CoordinatorDaemon:
                     ws["last_escalated_at"] = now
                     if can_send:
                         try:
-                            self.bridge.send_message(
+                            br.send_message(
                                 cid,
                                 "[RA Coordinator Guard] 检测到尝试离线二进制解析 `.uasset`/`.umap`。"
                                 "请立即停止离线解析，将已有结论写入 `report.md`，并通过 `ra_coord.py acquire --mode READ_ONLY_MCP` 排队等待在线 `ue-mcp` 查询。",
@@ -647,7 +669,7 @@ class CoordinatorDaemon:
                     ws["last_escalated_at"] = now
                     if can_send and (steps_since_progress >= spin_emergency or in_compaction_loop):
                         try:
-                            self.bridge.send_message(
+                            br.send_message(
                                 cid,
                                 f"[RA Coordinator Guard] 检测到疑似空转（近 {steps_since_progress} 步无工作区文件/代码写入/heartbeat 进展，"
                                 f"窗口内连续无进展压缩 {len(comp_ts)} 次）。请立刻收束当前思路，把阶段性发现写入 `report.md` 并调用 `ra_coord.py heartbeat`。",
@@ -678,7 +700,7 @@ class CoordinatorDaemon:
                 stalled = stalled_bg_cmds[0]
                 if can_send and ws["nudge_count"] < max_nudges and (now - ws["last_nudge_at"]) >= 90:
                     try:
-                        res = self.bridge.send_message(
+                        res = br.send_message(
                             cid,
                             f"[RA Coordinator Watchdog] 检测到后台命令 `{stalled['task_id']}` 已连续 "
                             f"{stalled['silent_sec']}s 无任何日志输出（疑似卡死或后台任务泄露：{stalled['desc']}）。"
@@ -730,7 +752,7 @@ class CoordinatorDaemon:
                             still_idle = True
                             if can_inspect:
                                 try:
-                                    recheck = self.bridge.inspect_session(cid)
+                                    recheck = br.inspect_session(cid)
                                     if recheck.get("ok") and str(recheck.get("run_state") or "") != "IDLE":
                                         still_idle = False
                                 except (AgentBridgeError, AntigravityError):
@@ -745,7 +767,7 @@ class CoordinatorDaemon:
                                     else f"无活跃定时器且持续 IDLE {int(idle_age)}s（疑似漏设 schedule）"
                                 )
                                 try:
-                                    res = self.bridge.send_message(
+                                    res = br.send_message(
                                         cid,
                                         f"[RA Coordinator Watchdog] 检测到任务 `{tid}` 异常静默（{lease_desc}）。"
                                         f"请立即查验状态并继续推进；若等待异步 PIE 剧本请设置唤醒或继续轮询，"
@@ -815,29 +837,46 @@ class CoordinatorDaemon:
 
     def dispatch_escalations_to_manager(self) -> int:
         pending = self.store.list_unhandled_events(limit=20)
-        if not pending or not (self.bridge.supports("create_session") and self.bridge.supports("send_message")):
+        if not pending:
             return 0
 
         now = self.clock_fn()
         mgr_cid = self.store.get_kv("active_manager_conv_id", "").strip()
+        mgr_agent = self.store.get_kv("active_manager_agent_kind", "").strip()
         need_spawn = True
+        active_mgr_br: Optional[AgentSessionBridge] = None
 
         if mgr_cid:
-            if self.bridge.supports("inspect_session"):
-                try:
-                    insp = self.bridge.inspect_session(mgr_cid)
-                    if insp.get("ok") and not bool(insp.get("archived", False)) and insp.get("run_state") != "ARCHIVED":
-                        need_spawn = False
-                except (AgentBridgeError, AntigravityError):
-                    need_spawn = True
-            else:
-                need_spawn = False
+            cand_br = self.router.for_agent(mgr_agent)
+            if cand_br.supports("send_message"):
+                if cand_br.supports("inspect_session"):
+                    try:
+                        insp = cand_br.inspect_session(mgr_cid)
+                        if insp.get("ok") and not bool(insp.get("archived", False)) and insp.get("run_state") != "ARCHIVED":
+                            need_spawn = False
+                            active_mgr_br = cand_br
+                    except (AgentBridgeError, AntigravityError):
+                        need_spawn = True
+                else:
+                    need_spawn = False
+                    active_mgr_br = cand_br
 
         try:
             if need_spawn:
+                pref_agent = ""
+                for ev in pending:
+                    pref_agent = self.store.resolve_agent_kind(
+                        task_id=str(ev.get("task_id") or ""),
+                        conv_id=str(ev.get("conv_id") or ""),
+                    )
+                    if pref_agent:
+                        break
+                chosen_agent, spawn_br = self.router.select_manager_bridge(pref_agent)
+                if spawn_br is None:
+                    return 0
                 prompt = self._build_manager_escalation_prompt(pending, is_initial=True)
                 model = str(self.cfg.get("manager_model") or "pro").strip()
-                created = self.bridge.create_session(
+                created = spawn_br.create_session(
                     cwd=str(self.cfg.get("project_root") or ""),
                     title="[RA Manager] 批处理保底调度",
                     model=model,
@@ -848,19 +887,21 @@ class CoordinatorDaemon:
                 if not mgr_cid:
                     raise AgentBridgeError("create_session returned empty conv_id")
                 self.store.set_kv("active_manager_conv_id", mgr_cid)
+                self.store.set_kv("active_manager_agent_kind", chosen_agent)
                 self.store.set_kv("manager_spawned_at", str(now))
                 self.store.delete_kv("batch_settled_since")
                 self.store.record_event(
                     "MANAGER_SPAWN",
-                    f"Lazy-spawned fallback Manager Agent {mgr_cid[:8]} for {len(pending)} escalation(s)",
+                    f"Lazy-spawned fallback Manager Agent {mgr_cid[:8]} ({chosen_agent or spawn_br.driver_name}) for {len(pending)} escalation(s)",
                     conv_id=mgr_cid,
-                    payload={"event_ids": [e["event_id"] for e in pending]},
+                    payload={"event_ids": [e["event_id"] for e in pending], "agent_kind": chosen_agent},
                     handled=1,
                 )
-                self.logger.info("Spawned fallback Manager Agent %s for %d events", mgr_cid[:8], len(pending))
+                self.logger.info("Spawned fallback Manager Agent %s (%s) for %d events", mgr_cid[:8], chosen_agent or spawn_br.driver_name, len(pending))
             else:
+                assert active_mgr_br is not None
                 prompt = self._build_manager_escalation_prompt(pending, is_initial=False)
-                self.bridge.send_message(mgr_cid, prompt, steer=self.bridge.live_steer())
+                active_mgr_br.send_message(mgr_cid, prompt, steer=active_mgr_br.live_steer())
                 self.store.delete_kv("batch_settled_since")
                 self.logger.info("Forwarded %d escalations to active Manager Agent %s", len(pending), mgr_cid[:8])
 
@@ -897,14 +938,14 @@ class CoordinatorDaemon:
                 return False
 
             # When waiting_grace > 0 and non-closed tasks exist, require all of them to be WAITING_USER and IDLE
-            can_inspect = self.bridge.supports("inspect_session")
             for t in tasks:
                 if t.get("status") == "ACTIVE":
                     self.store.delete_kv("batch_settled_since")
                     return False
-                if can_inspect and t.get("conv_id"):
+                tbr = self.router.for_task(t)
+                if tbr.supports("inspect_session") and t.get("conv_id"):
                     try:
-                        c = self.bridge.inspect_session(t["conv_id"])
+                        c = tbr.inspect_session(t["conv_id"])
                         if c.get("ok") and str(c.get("run_state") or "") == "RUNNING":
                             self.store.delete_kv("batch_settled_since")
                             return False
@@ -912,13 +953,16 @@ class CoordinatorDaemon:
                         pass
 
             # Manager itself must be IDLE (never archive mid-turn!)
-            if can_inspect:
+            mgr_agent = self.store.get_kv("active_manager_agent_kind", "").strip()
+            mgr_br = self.router.for_agent(mgr_agent)
+            if mgr_br.supports("inspect_session"):
                 try:
-                    mconv = self.bridge.inspect_session(mgr_cid)
+                    mconv = mgr_br.inspect_session(mgr_cid)
                     if mconv.get("ok"):
                         if bool(mconv.get("archived", False)) or mconv.get("run_state") == "ARCHIVED":
                             # Already archived externally -> clean state immediately
                             self.store.delete_kv("active_manager_conv_id")
+                            self.store.delete_kv("active_manager_agent_kind")
                             self.store.delete_kv("manager_spawned_at")
                             self.store.delete_kv("batch_settled_since")
                             return True
@@ -928,6 +972,7 @@ class CoordinatorDaemon:
                 except (AgentBridgeError, AntigravityError) as ex:
                     if "404" in str(ex) or "not_found" in str(ex).lower():
                         self.store.delete_kv("active_manager_conv_id")
+                        self.store.delete_kv("active_manager_agent_kind")
                         self.store.delete_kv("manager_spawned_at")
                         self.store.delete_kv("batch_settled_since")
                         return True
@@ -954,14 +999,17 @@ class CoordinatorDaemon:
         summary_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         archived_ok = False
-        if self.bridge.supports("archive_session"):
+        mgr_agent = self.store.get_kv("active_manager_agent_kind", "").strip()
+        mgr_br = self.router.for_agent(mgr_agent)
+        if mgr_br.supports("archive_session"):
             try:
-                res = self.bridge.archive_session(mgr_cid, reason="batch settled")
+                res = mgr_br.archive_session(mgr_cid, reason="batch settled")
                 archived_ok = bool(res.get("ok"))
             except (AgentBridgeError, AntigravityError) as ex:
                 self.logger.warning("Failed archiving Manager %s: %s", mgr_cid[:8], ex)
 
         self.store.delete_kv("active_manager_conv_id")
+        self.store.delete_kv("active_manager_agent_kind")
         self.store.delete_kv("manager_spawned_at")
         self.store.delete_kv("batch_settled_since")
         self.store.record_event(
@@ -1128,20 +1176,25 @@ class CoordinatorDaemon:
     def process_pending_session_archives(self) -> List[str]:
         """Archive user-confirmed completed/aborted worker conversations once they settle to IDLE."""
         pending = self.store.list_pending_session_archives()
-        if not pending or not self.bridge.supports("archive_session"):
+        if not pending or not self.router.any_supports("archive_session"):
             return []
 
         now = self.clock_fn()
         grace = max(0, self._cfg_int("session_archive_idle_grace_sec", 5))
-        can_inspect = self.bridge.supports("inspect_session")
         archived: List[str] = []
 
         for req in pending:
             cid = str(req.get("conv_id") or "").strip()
             tid = str(req.get("task_id") or "").strip()
+            akind = str(req.get("agent_kind") or "").strip()
             reason = str(req.get("reason") or "").strip()
             if not cid:
                 continue
+
+            br = self.router.for_agent(akind)
+            if not br.supports("archive_session"):
+                continue
+            can_inspect = br.supports("inspect_session")
 
             gate = self.store.check_session_archivable(cid)
             if not gate.get("ok"):
@@ -1162,7 +1215,7 @@ class CoordinatorDaemon:
 
             if can_inspect:
                 try:
-                    insp = self.bridge.inspect_session(cid)
+                    insp = br.inspect_session(cid)
                 except (AgentBridgeError, AntigravityError) as ex:
                     err_txt = str(ex)
                     if "404" in err_txt or "not_found" in err_txt.lower():
@@ -1203,7 +1256,7 @@ class CoordinatorDaemon:
                         continue
 
             try:
-                res = self.bridge.archive_session(cid, reason=reason)
+                res = br.archive_session(cid, reason=reason)
                 if not res.get("ok"):
                     raise AgentBridgeError(str(res.get("error") or "archive_session returned ok=false"))
                 self.store.mark_session_archive_result(
@@ -1214,7 +1267,7 @@ class CoordinatorDaemon:
                     via="sidecar",
                 )
                 archived.append(cid)
-                self.logger.info("Archived settled task conversation %s (task=%s)", cid[:8], tid or "-")
+                self.logger.info("Archived settled task conversation %s (task=%s, agent=%s)", cid[:8], tid or "-", akind or br.driver_name)
             except (AgentBridgeError, AntigravityError) as ex:
                 self.store.mark_session_archive_result(
                     conv_id=cid,
@@ -1296,16 +1349,19 @@ class CoordinatorDaemon:
         self.store.set_kv("daemon_mode", "standalone" if standalone else "agy")
 
         try:
-            bridge_status = self.bridge.status_summary()
-            self.store.set_kv("agent_bridge_status", json.dumps(bridge_status, ensure_ascii=False))
+            self.router.refresh(self.cfg)
+            self.bridge = self.router.for_agent("")
+            all_bs = self.router.all_statuses()
+            self.store.set_kv("agent_bridges_status", json.dumps(all_bs, ensure_ascii=False))
+            self.store.set_kv("agent_bridge_status", json.dumps(self.router.primary_status(), ensure_ascii=False))
         except Exception:
-            bridge_status = {}
+            pass
 
         probe = self.reconcile_editor_telemetry(force=force_editor_probe)
         wd_stats = self._run_watchdog_on_tasks()
         promoted = self.promote_and_wake_waiters()
-        can_manager = self.bridge.supports("create_session") and self.bridge.supports("send_message")
-        if can_manager:
+        _, mgr_br = self.router.select_manager_bridge()
+        if mgr_br is not None:
             dispatched = self.dispatch_escalations_to_manager()
             retired = self.evaluate_manager_retirement(force=False)
         else:

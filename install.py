@@ -73,7 +73,7 @@ FEISHU_CLI_REPO_URL = "https://github.com/riba2534/feishu-cli"
 FEISHU_CLI_RELEASES_URL = "https://github.com/riba2534/feishu-cli/releases"
 
 # Unified workflow across all Agents: do NOT strip manager-agent-runbook.md or archive-session;
-# non-AGY agents unlock those capabilities dynamically by implementing <core_root>/agent_bridge.py.
+# non-AGY agents each unlock those capabilities independently via <core_root>/agent_bridges/<agent>.py.
 NON_AGY_EXCLUDED_SKILL_RELPATHS: set[str] = set()
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -470,7 +470,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
         },
         adapt_md_core_root=standalone_core_dir,
         adapt_md_project_root=sa_eff_proj,
-        agent_name="claude",
+        agent_name="standalone",
     )
 
     def _non_agy_agent_diff(agent_name: str, skills_root: Path) -> Dict[str, Any]:
@@ -713,26 +713,66 @@ def _adapt_markdown_paths(
         text = text.replace("file:///C:/Zero/", f"file:///{proj_fwd}/")
         text = text.replace(r"C:\Zero", norm_proj)
 
-    # Keep unified full workflow for all Agents; inject Agent Session Bridge self-bootstrap guidance for non-AGY installs
+    # Keep unified full workflow for all Agents; inject per-Agent Session Bridge self-bootstrap guidance for non-AGY installs
     if agent_name != "agy":
         rel_low = rel_posix.replace("\\", "/").lower()
+        is_named_agent = agent_name not in ("", "standalone", "default")
+        bridge_rel = f"agent_bridges\\{agent_name}.py" if is_named_agent else "agent_bridges\\<agent>.py"
+        agent_flag = f" --agent {agent_name}" if is_named_agent else ""
+        agent_env_tip = (
+            f"（注册任务时会自动识别或可显式传 `--agent {agent_name}` / 设置 `$env:RA_AGENT_KIND = \"{agent_name}\"`，与其他本地 Agent 的桥接完全隔离）"
+            if is_named_agent
+            else "（支持多 Agent 独立接入：每个 Agent 各自维护 `<core_root>\\agent_bridges\\<agent>.py`，互不覆盖）"
+        )
         if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
             standalone_banner = (
-                "\n> **通用 Agent 运行与会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                "\n> **通用 Agent 运行与独立会话桥接说明（由 `install.py` 自动适配路径）**：\n"
                 "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
-                "> - 看门狗与宿主 Agent 的所有会话交互（唤醒/轻推/拉起保底大脑/归档/日志巡检）通过本地 `<core_root>/agent_bridge.py` 桥接（契约见 `AGENT_BRIDGE_CONTRACT.md`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
-                "> - 可随时运行 `py -3 $COORD bridge-status` / `bridge-test` 查看或自检本机已补全的会话桥接能力。\n"
+                f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `<core_root>\\{bridge_rel}` 接入{agent_env_tip}（契约见 `AGENT_BRIDGE_CONTRACT.md`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
+                f"> - 可随时运行 `py -3 $COORD bridge-status{agent_flag}` / `bridge-test{agent_flag}` 查看或自检本机已补全的会话桥接能力。\n"
             )
             marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
             if marker in text:
                 text = text.replace(marker, marker + "\n" + standalone_banner, 1)
         elif rel_low.endswith("ra-coordinator-control/skill.md") or "sidecar://dashboard" in text:
+            coord_repl = f"- Standalone 后台守护进程通过 `py -3 $COORD daemon start|stop|status` 管理（首次 `register`/`acquire` 会自动懒拉起）；各 Agent 会话控制能力通过 `AGENT_BRIDGE_CONTRACT.md` 与专属 `<core_root>\\{bridge_rel}` 独立按需自补全，运行 `py -3 $COORD bridge-status{agent_flag}` 查看。"
             text = re.sub(
                 r"- Never hand-edit [^\n]*sidecar://dashboard[^\n]*",
-                "- Standalone 后台守护进程通过 `py -3 $COORD daemon start|stop|status` 管理（首次 `register`/`acquire` 会自动懒拉起）；会话控制能力通过 `AGENT_BRIDGE_CONTRACT.md` 与 `<core_root>/agent_bridge.py` 按需自补全，运行 `py -3 $COORD bridge-status` 查看。",
+                lambda _m: coord_repl,
                 text,
             )
     return text
+
+
+def _is_excluded_rel(rel: str, exclude_rel: set[str]) -> bool:
+    if rel in exclude_rel:
+        return True
+    if rel == "agent_bridges" or rel.startswith("agent_bridges/"):
+        return True
+    return False
+
+
+def _scaffold_agent_bridge(
+    core_dst: Path,
+    agent_name: str,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Scaffold an independent per-Agent bridge at <core_dst>/agent_bridges/<agent_name>.py (never overwrites)."""
+    bridges_dir = core_dst / "agent_bridges"
+    bridge_dst = bridges_dir / f"{agent_name}.py"
+    bridge_tmpl = SRC_PIPELINE / "agent_bridge.example.py"
+    if bridge_dst.is_file():
+        return {"agent": agent_name, "path": str(bridge_dst), "action": "preserved"}
+    if not bridge_tmpl.is_file():
+        return {"agent": agent_name, "path": str(bridge_dst), "action": "skipped_missing_template"}
+    if not dry_run:
+        bridges_dir.mkdir(parents=True, exist_ok=True)
+        raw = bridge_tmpl.read_text(encoding="utf-8")
+        rendered = raw.replace('AGENT_NAME = "unconfigured"', f'AGENT_NAME = "{agent_name}"', 1)
+        rendered = rendered.replace("local agent_bridge.py", f"agent_bridges/{agent_name}.py")
+        bridge_dst.write_text(rendered, encoding="utf-8", newline="\n")
+    return {"agent": agent_name, "path": str(bridge_dst), "action": "scaffolded"}
 
 
 def _compute_sync_diff(
@@ -753,7 +793,7 @@ def _compute_sync_diff(
         rel = p.relative_to(src).as_posix()
         if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".log"):
             continue
-        if rel in exclude_rel or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
+        if _is_excluded_rel(rel, exclude_rel) or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
             continue
         if not p.is_file():
             continue
@@ -806,7 +846,7 @@ def _sync_tree(
         rel = p.relative_to(src).as_posix()
         if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".log"):
             continue
-        if rel in exclude_rel or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
+        if _is_excluded_rel(rel, exclude_rel) or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
             continue
         target = dst / p.relative_to(src)
         if p.is_dir():
@@ -1052,17 +1092,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             dry_run=dry_run,
             adapt_md_core_root=core_dst,
             adapt_md_project_root=proj_root,
-            agent_name=non_agy[0],
+            agent_name="standalone",
         )
-        # Scaffold user/Agent-owned local agent_bridge.py once (NEVER overwritten on upgrades)
-        bridge_dst = core_dst / "agent_bridge.py"
-        bridge_tmpl = SRC_PIPELINE / "agent_bridge.example.py"
-        bridge_action = "preserved"
-        if not bridge_dst.is_file() and bridge_tmpl.is_file():
-            bridge_action = "scaffolded"
-            if not dry_run:
-                core_dst.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(bridge_tmpl, bridge_dst)
+        # Scaffold independent per-Agent bridge files at <core_dst>/agent_bridges/<agent>.py (NEVER overwritten)
+        scaffolded_bridges = [_scaffold_agent_bridge(core_dst, a, dry_run=dry_run) for a in non_agy]
         standalone_db = core_dst / "data" / "coordinator.sqlite"
         core_has_cfg = (core_dst / "config.json").is_file()
         core_overrides: Dict[str, Any] = {
@@ -1099,7 +1132,8 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "dest": str(core_dst),
                 "files_synced": core_copied,
                 "config_action": core_cfg_state,
-                "agent_bridge": {"path": str(bridge_dst), "action": bridge_action},
+                "agent_bridges": scaffolded_bridges,
+                "agent_bridge": scaffolded_bridges[0] if scaffolded_bridges else {},
                 "monitor_shortcut": str(monitor_bat),
                 "daemon_shortcuts": daemon_bats,
             }
@@ -1531,7 +1565,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     non_agy = [a for a in target_agents if a != "agy"]
     if non_agy:
         core_dst = home / ".ra-task-pipeline"
-        if confirm and (core_dst / "scripts" / "ra_coord.py").is_file():
+        remaining_non_agy = [
+            a
+            for a in ("claude", "codex", "trae")
+            if a not in non_agy and (home / f".{a}" / "skills" / "ra-task-flow").is_dir()
+        ]
+        if not remaining_non_agy and confirm and (core_dst / "scripts" / "ra_coord.py").is_file():
             subprocess.run(
                 [_console_python_exe(), str(core_dst / "scripts" / "ra_coord.py"), "daemon", "stop"],
                 capture_output=True,
@@ -1548,7 +1587,14 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                     removed.append(f"hook:{csettings}")
                     if confirm:
                         uninstall_claude_hook(csettings)
-        _rm_dir(core_dst)
+            if remaining_non_agy:
+                br_file = core_dst / "agent_bridges" / f"{a}.py"
+                if br_file.is_file():
+                    removed.append(str(br_file))
+                    if confirm:
+                        br_file.unlink()
+        if not remaining_non_agy:
+            _rm_dir(core_dst)
 
     # Remove Desktop monitor shortcut if no remaining installation needs it
     desktop_lnk = _resolve_desktop_dir(home, explicit_home=bool(args.home)) / DESKTOP_MONITOR_SHORTCUT_NAME

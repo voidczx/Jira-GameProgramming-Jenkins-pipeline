@@ -273,9 +273,22 @@ def _build_artifact_inventory(task_dir: Path) -> Dict[str, Any]:
     }
 
 
+def _detect_agent_kind_safe(explicit: str, cfg: Dict[str, Any]) -> str:
+    coord_dir = SCRIPT_DIR.parent / "sidecars" / "coordinator"
+    if coord_dir.is_dir() and str(coord_dir) not in sys.path:
+        sys.path.insert(0, str(coord_dir))
+    try:
+        from agent_bridge import detect_agent_kind  # type: ignore
+
+        return str(detect_agent_kind(explicit, cfg) or "")
+    except Exception:
+        return (explicit or "").strip().lower()
+
+
 def _check_previous_conversation_active(
     prev_conv_id: str,
     cfg: Dict[str, Any],
+    agent_kind: str = "",
 ) -> Tuple[bool, str]:
     """Check whether prev_conv_id is still actively running or holding a coordinator lease.
 
@@ -302,14 +315,14 @@ def _check_previous_conversation_active(
         except sqlite3.Error:
             pass
 
-    # 2. Check active session via Agent Session Bridge (works for AGY LS RPC and any external agent_bridge.py)
+    # 2. Check active session via Agent Session Bridge (works for AGY LS RPC and any external agent_bridges/<agent>.py)
     coord_dir = SCRIPT_DIR.parent / "sidecars" / "coordinator"
     if coord_dir.is_dir() and str(coord_dir) not in sys.path:
         sys.path.insert(0, str(coord_dir))
     try:
         from agent_bridge import build_session_bridge  # type: ignore
 
-        bridge = build_session_bridge(cfg, core_root=SCRIPT_DIR.parent)
+        bridge = build_session_bridge(cfg, core_root=SCRIPT_DIR.parent, agent_kind=agent_kind)
         if bridge.supports("inspect_session"):
             insp = bridge.inspect_session(cid)
             if insp.get("ok") and (not bool(insp.get("archived", False))) and str(insp.get("run_state") or "") == "RUNNING":
@@ -328,6 +341,7 @@ def _apply_conversation_takeover(
     *,
     force: bool = False,
     note: str = "",
+    new_agent_kind: str = "",
 ) -> Tuple[bool, str, str]:
     """Transfer conversation_id ownership from old_conv_id to new_conv_id with concurrency guard.
 
@@ -336,12 +350,16 @@ def _apply_conversation_takeover(
     new_cid = (new_conv_id or "").strip()
     prev_cid = str(state.get("conversation_id") or "").strip()
     if not new_cid:
-        return False, "Missing new conversation_id (pass --conv-id or run inside Antigravity).", prev_cid
+        return False, "Missing new conversation_id (pass --conv-id or run inside an Agent session).", prev_cid
     if prev_cid == new_cid:
+        if new_agent_kind and not state.get("agent_kind"):
+            state["agent_kind"] = new_agent_kind
+            save_state(task_dir, state)
         return True, "", prev_cid
 
     if prev_cid and not force:
-        active, reason = _check_previous_conversation_active(prev_cid, cfg)
+        prev_agent = str(state.get("agent_kind") or "").strip()
+        active, reason = _check_previous_conversation_active(prev_cid, cfg, agent_kind=prev_agent)
         if active:
             return False, f"Concurrent takeover blocked: {reason}. Pass --force only after confirming the prior session stopped.", prev_cid
 
@@ -350,6 +368,8 @@ def _apply_conversation_takeover(
         prev_list.append(prev_cid)
     state["previous_conversation_ids"] = prev_list
     state["conversation_id"] = new_cid
+    if new_agent_kind:
+        state["agent_kind"] = new_agent_kind
     save_state(task_dir, state)
     summary = f"会话接管：{prev_cid[:8] or 'none'} -> {new_cid[:8]}"
     detail = note or ("force=true" if force else "verified prior session idle/archived")
@@ -383,6 +403,7 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         or os.environ.get("CODEX_SESSION_ID", "")
         or os.environ.get("RA_SESSION_ID", "")
     ).strip()
+    agent_kind = _detect_agent_kind_safe(getattr(args, "agent", ""), cfg)
 
     if task_type == "bug":
         _write_if_missing(task_dir / "report.md", _bug_report_stub(slug, jira_key, title))
@@ -417,6 +438,8 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             state["jira"]["url"] = jira_url
         if conv_id and not existing_cid:
             state["conversation_id"] = conv_id
+            if agent_kind and not state.get("agent_kind"):
+                state["agent_kind"] = agent_kind
             save_state(task_dir, state)
         elif conv_id and existing_cid and conv_id != existing_cid:
             if getattr(args, "takeover", False):
@@ -427,6 +450,7 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     cfg,
                     force=bool(getattr(args, "force", False)),
                     note="init --takeover",
+                    new_agent_kind=agent_kind,
                 )
                 if not ok:
                     print(
@@ -452,6 +476,8 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     f"to transfer ownership cleanly."
                 )
         else:
+            if agent_kind and not state.get("agent_kind"):
+                state["agent_kind"] = agent_kind
             save_state(task_dir, state)
     else:
         created = True
@@ -462,6 +488,7 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "task_dir": str(task_dir.resolve()),
             "project_root": str(project_root.resolve()),
             "conversation_id": conv_id,
+            "agent_kind": agent_kind,
             "previous_conversation_ids": [],
             "title": title,
             "phase": "INTAKE",
@@ -505,6 +532,7 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         "task_dir": state["task_dir"],
         "phase": state["phase"],
         "conversation_id": state.get("conversation_id") or "",
+        "agent_kind": state.get("agent_kind") or "",
         "state_file": str(sp.resolve()),
     }
     if handoff_warning:
@@ -517,7 +545,14 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 def cmd_takeover(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     task_dir = Path(args.task_dir)
-    new_cid = (args.conv_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    new_cid = (
+        args.conv_id
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CLAUDE_SESSION_ID", "")
+        or os.environ.get("CODEX_SESSION_ID", "")
+        or os.environ.get("RA_SESSION_ID", "")
+    ).strip()
+    new_agent_kind = _detect_agent_kind_safe(getattr(args, "agent", ""), cfg)
     sp = state_path(task_dir)
     if not sp.is_file():
         raise FileNotFoundError(
@@ -532,6 +567,7 @@ def cmd_takeover(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         cfg,
         force=bool(args.force),
         note=args.note or "",
+        new_agent_kind=new_agent_kind,
     )
     if not ok:
         print(
@@ -1104,7 +1140,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--jira", default="", help="Optional Jira key, e.g. RA-12345")
     p_init.add_argument("--jira-status", default="", help="Optional Jira status at intake")
     p_init.add_argument("--title", default="", help="Task title")
-    p_init.add_argument("--conv-id", default="", help="Antigravity conversationId (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_init.add_argument("--conv-id", default="", help="Session/conversation ID (auto-detected from env if omitted)")
+    p_init.add_argument("--agent", default="", help="Host Agent identifier (e.g. agy, codex, claude, trae; auto-detected if omitted)")
     p_init.add_argument("--takeover", action="store_true", help="Transfer conversation_id ownership if workspace already exists")
     p_init.add_argument("--force", action="store_true", help="Bypass active-session concurrency guard during --takeover")
     p_init.add_argument("--project-root", default="", help="Override project root (default C:\\Zero)")
@@ -1112,7 +1149,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tk = sub.add_parser("takeover", help="Transfer workspace ownership from an idle/archived session to the current session")
     p_tk.add_argument("--task-dir", required=True)
-    p_tk.add_argument("--conv-id", default="", help="New conversationId (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_tk.add_argument("--conv-id", default="", help="New session/conversation ID (auto-detected from env if omitted)")
+    p_tk.add_argument("--agent", default="", help="Host Agent identifier for the taking-over session")
     p_tk.add_argument("--note", default="", help="Optional handoff note logged to TIMELINE.md")
     p_tk.add_argument("--force", action="store_true", help="Bypass active-session concurrency guard")
     p_tk.set_defaults(func=cmd_takeover)

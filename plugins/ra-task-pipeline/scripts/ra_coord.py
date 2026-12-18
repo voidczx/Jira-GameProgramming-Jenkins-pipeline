@@ -30,7 +30,10 @@ for p in (SCRIPT_DIR, COORDINATOR_DIR):
 from agent_bridge import (  # noqa: E402
     BRIDGE_CAPABILITY_KEYS,
     AgentBridgeError,
-    build_session_bridge,
+    AgentSessionBridge,
+    build_bridge_router,
+    detect_agent_kind,
+    normalize_agent_kind,
 )
 from ag_runtime import (  # noqa: E402
     AntigravityError,
@@ -118,14 +121,23 @@ def _maybe_autostart_standalone_daemon(
         return False
 
 
+def _bridge_hint_path(agent_kind: str) -> Path:
+    ak = normalize_agent_kind(agent_kind)
+    if ak and ak not in ("agy", "default"):
+        return PLUGIN_ROOT / "agent_bridges" / f"{ak}.py"
+    return PLUGIN_ROOT / "agent_bridges" / "<agent>.py"
+
+
 def cmd_register(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     store = _resolve_store(args, cfg)
     cid = _resolve_conv_id(args)
     if not cid and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "standalone":
         cid = f"standalone:{args.task_id}"
     if not cid:
-        raise ValueError("Missing conversation_id (pass --conv-id or set ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / RA_SESSION_ID).")
-    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+        raise ValueError("Missing conversation_id (pass --conv-id or set ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / CODEX_SESSION_ID / RA_SESSION_ID).")
+    agent_kind = detect_agent_kind(getattr(args, "agent", ""), cfg)
+    router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    bridge = router.for_agent(agent_kind)
     init_offset: Optional[int] = None
     if bridge.driver_name != "agy" and bridge.supports("read_transcript_delta"):
         init_offset = bridge.current_transcript_end_offset(cid)
@@ -140,6 +152,7 @@ def cmd_register(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         phase=args.phase or "INTAKE",
         takeover=bool(args.takeover),
         initial_transcript_offset=init_offset,
+        agent_kind=agent_kind,
     )
     if res.get("ok") and _maybe_autostart_standalone_daemon(store, cfg, args):
         res["standalone_daemon_autostarted"] = True
@@ -308,17 +321,26 @@ def cmd_inspect_occupant(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 def cmd_message(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     store = _resolve_store(args, cfg)
-    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    target_cid = str(args.conv_id or "").strip()
+    task_id = str(getattr(args, "task_id", "") or "").strip()
+    agent_kind = (
+        normalize_agent_kind(getattr(args, "agent", ""))
+        or store.resolve_agent_kind(task_id=task_id, conv_id=target_cid)
+        or detect_agent_kind("", cfg)
+    )
+    router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    bridge = router.for_agent(agent_kind)
     if not bridge.supports("send_message"):
         print(
             json.dumps(
                 {
                     "ok": True,
                     "status": "not_supported",
+                    "agent_kind": agent_kind,
                     "driver": bridge.driver_name,
                     "reason": (
-                        "Active Agent Session Bridge does not yet implement `send_message`. "
-                        f"Implement `handle_send_message` in `{PLUGIN_ROOT / 'agent_bridge.py'}` per AGENT_BRIDGE_CONTRACT.md to enable cross-session directives."
+                        f"Agent Session Bridge for `{agent_kind or 'default'}` does not yet implement `send_message`. "
+                        f"Implement `handle_send_message` in `{_bridge_hint_path(agent_kind)}` per AGENT_BRIDGE_CONTRACT.md to enable cross-session directives."
                     ),
                 },
                 ensure_ascii=False,
@@ -326,7 +348,6 @@ def cmd_message(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             )
         )
         return 0
-    target_cid = str(args.conv_id or "").strip()
     text = str(args.text or "").strip()
     if not target_cid or not text:
         raise ValueError("Both --conv-id and --text are required.")
@@ -335,14 +356,22 @@ def cmd_message(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     eid = store.record_event(
         "MANAGER_DIRECTIVE",
         f"Sent manager directive to conv {target_cid[:8]}: {text[:140]}",
-        task_id=str(getattr(args, "task_id", "") or ""),
+        task_id=task_id,
         conv_id=target_cid,
-        payload={"steer": steer, "text": text[:1000], "driver": bridge.driver_name},
+        payload={"steer": steer, "text": text[:1000], "driver": bridge.driver_name, "agent_kind": agent_kind},
         handled=1,
     )
     print(
         json.dumps(
-            {"ok": True, "event_id": eid, "conv_id": target_cid, "steer": steer, "result": send_res},
+            {
+                "ok": True,
+                "event_id": eid,
+                "conv_id": target_cid,
+                "agent_kind": agent_kind,
+                "driver": bridge.driver_name,
+                "steer": steer,
+                "result": send_res,
+            },
             ensure_ascii=False,
             indent=2,
         )
@@ -376,9 +405,13 @@ def cmd_preempt_editor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             ttl_sec=int(cfg.get("lease_ttl_sec") or 1800),
             max_skips=int(cfg.get("warm_editor_max_skips") or 3),
         )
-        bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
-        if promoted and bridge.supports("send_message"):
+        if promoted:
+            router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
             for grant in promoted:
+                ak = store.resolve_agent_kind(task_id=str(grant.get("task_id") or ""), conv_id=str(grant.get("conv_id") or ""))
+                bridge = router.for_agent(ak)
+                if not bridge.supports("send_message"):
+                    continue
                 try:
                     bridge.send_message(
                         grant["conv_id"],
@@ -438,20 +471,37 @@ def cmd_unregister(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 
 def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
-    is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+    store = _resolve_store(args, cfg)
+    cid = _resolve_conv_id(args)
+    task_id = str(getattr(args, "task_id", "") or "").strip()
+    agent_kind = (
+        normalize_agent_kind(getattr(args, "agent", ""))
+        or (store.resolve_agent_kind(task_id=task_id, conv_id=cid) if (task_id or cid) else "")
+        or detect_agent_kind("", cfg)
+    )
+    router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    bridge = router.for_agent(agent_kind)
+    is_agy_target = (
+        agent_kind == "agy"
+        or (
+            (not agent_kind)
+            and str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+            and bridge.driver_name == "agy"
+        )
+    )
     # In AGY mode, the Sidecar daemon holds LS env even if this CLI shell doesn't;
-    # for non-AGY external bridges, check the bridge's live `archive_session` capability.
-    if (not is_agy_mode) and (not bridge.supports("archive_session")):
+    # for non-AGY external bridges, check the target Agent bridge's live `archive_session` capability.
+    if (not is_agy_target) and (not bridge.supports("archive_session")):
         print(
             json.dumps(
                 {
                     "ok": True,
                     "status": "not_supported",
+                    "agent_kind": agent_kind,
                     "driver": bridge.driver_name,
                     "reason": (
-                        "Active Agent Session Bridge does not yet implement `archive_session`. "
-                        f"Implement `handle_archive_session` in `{PLUGIN_ROOT / 'agent_bridge.py'}` per AGENT_BRIDGE_CONTRACT.md to enable automated session archiving."
+                        f"Agent Session Bridge for `{agent_kind or 'default'}` does not yet implement `archive_session`. "
+                        f"Implement `handle_archive_session` in `{_bridge_hint_path(agent_kind)}` per AGENT_BRIDGE_CONTRACT.md to enable automated session archiving."
                     ),
                 },
                 ensure_ascii=False,
@@ -459,11 +509,8 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             )
         )
         return 0
-    store = _resolve_store(args, cfg)
-    cid = _resolve_conv_id(args)
     if not cid:
         raise ValueError("Missing conversation_id (pass --conv-id or set ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / CODEX_SESSION_ID / RA_SESSION_ID).")
-    task_id = str(getattr(args, "task_id", "") or "").strip()
     reason = str(getattr(args, "reason", "") or "user confirmed session archive").strip()
     archive_now = bool(getattr(args, "now", False))
 
@@ -529,6 +576,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 "ok": True,
                 "mode": "now",
                 "status": "ARCHIVED",
+                "agent_kind": agent_kind,
                 "driver": bridge.driver_name,
                 "conv_id": cid,
                 "task_id": task_id,
@@ -557,7 +605,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             return 1
 
     # Default --after-idle mode: enqueue in SQLite for Coordinator daemon to execute once session settles to IDLE
-    req_res = store.request_session_archive(conv_id=cid, task_id=task_id, reason=reason)
+    req_res = store.request_session_archive(conv_id=cid, task_id=task_id, reason=reason, agent_kind=agent_kind)
     if not req_res.get("ok"):
         print(json.dumps(req_res, ensure_ascii=False, indent=2))
         return 3
@@ -569,6 +617,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     "ok": True,
                     "mode": "after_idle",
                     "status": "PENDING_IDLE",
+                    "agent_kind": agent_kind,
                     "driver": bridge.driver_name,
                     "conv_id": cid,
                     "task_id": task_id,
@@ -603,6 +652,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                         "ok": True,
                         "mode": "offline_fallback_now",
                         "status": "ARCHIVED",
+                        "agent_kind": agent_kind,
                         "driver": bridge.driver_name,
                         "conv_id": cid,
                         "task_id": task_id,
@@ -625,6 +675,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 "ok": True,
                 "mode": "after_idle",
                 "status": "PENDING_IDLE_DAEMON_OFFLINE",
+                "agent_kind": agent_kind,
                 "driver": bridge.driver_name,
                 "conv_id": cid,
                 "task_id": task_id,
@@ -664,10 +715,6 @@ def cmd_board(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     )
     if ev_arg is not None and int(ev_arg) > 0:
         board["recent_events"] = store.recent_events(limit=int(ev_arg))
-    if board.get("pending_archives"):
-        print(f"Pending Session Archives ({len(board['pending_archives'])}):")
-        for pa in board["pending_archives"]:
-            print(f"  - conv={str(pa.get('conv_id') or '')[:8]} | task={pa.get('task_id') or '-'} | {pa.get('reason') or ''}")
     if cat_limit > 0:
         board["recent_lease_events"] = lease_events
         board["recent_anomaly_events"] = anomaly_events
@@ -677,10 +724,11 @@ def cmd_board(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     d = board["daemon"]
     m = board["manager"]
+    m_agent = f"/{m['agent_kind']}" if m.get("agent_kind") else ""
     print(
         f"RA Coordinator Board | daemon={'ALIVE' if d['alive'] else 'OFFLINE'} "
         f"(pid={d['pid']}, hb_age={d['last_heartbeat_age_sec']}s) | "
-        f"manager={m['active_conv_id'][:8] if m['active_conv_id'] else 'IDLE/NONE'}"
+        f"manager={(m['active_conv_id'][:8] + m_agent) if m['active_conv_id'] else 'IDLE/NONE'}"
     )
     print(f"Editors ({len(board['editors'])}):")
     for e in board["editors"]:
@@ -695,9 +743,10 @@ def cmd_board(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     for t in board["tasks"]:
         edit_files = [f["rel_path"] for f in t.get("files") or [] if f["intent"] == "edit"]
         f_brief = f" edit={len(edit_files)}({', '.join(edit_files[:3])}{'...' if len(edit_files) > 3 else ''})" if edit_files else ""
+        ag_tag = f" agent={t['agent_kind']}" if t.get("agent_kind") else ""
         print(
             f"  - [{t['status']:12s}] {t['phase']:19s} | {t['task_id']} ({t.get('jira_key') or '-'}) "
-            f"conv={str(t.get('conv_id') or '')[:8]}{f_brief}"
+            f"conv={str(t.get('conv_id') or '')[:8]}{ag_tag}{f_brief}"
         )
         if t.get("summary"):
             print(f"    summary: {t['summary']}")
@@ -874,40 +923,55 @@ def cmd_dashboard(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 
 def cmd_bridge_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
-    desc = bridge.describe(force_refresh=True)
-    summary = bridge.status_summary()
+    router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    all_st = router.all_statuses(force_refresh=True)
+    req_agent = normalize_agent_kind(getattr(args, "agent", ""))
+    target_bridge = router.for_agent(req_agent)
+    desc = target_bridge.describe(force_refresh=True)
+    summary = target_bridge.status_summary()
+    bridges_dir = PLUGIN_ROOT / "agent_bridges"
     payload = {
         "ok": bool(desc.get("ok", True)),
         "coordinator_mode": str(cfg.get("coordinator_mode") or "agy"),
+        "requested_agent": req_agent,
+        "registered_agents": list(all_st.keys()),
         "contract_doc": str(PLUGIN_ROOT / "AGENT_BRIDGE_CONTRACT.md"),
-        "local_bridge_script": str(PLUGIN_ROOT / "agent_bridge.py"),
-        "local_bridge_exists": (PLUGIN_ROOT / "agent_bridge.py").is_file(),
+        "bridges_dir": str(bridges_dir),
+        "local_bridge_script": str(_bridge_hint_path(req_agent)) if req_agent else str(PLUGIN_ROOT / "agent_bridge.py"),
+        "local_bridge_exists": (_bridge_hint_path(req_agent).is_file() if req_agent else (PLUGIN_ROOT / "agent_bridge.py").is_file()),
+        "agent_bridges_config": cfg.get("agent_bridges") or {},
         "agent_bridge_cmd": cfg.get("agent_bridge_cmd") or [],
+        "bridges": all_st,
         **summary,
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print("=== RA Coordinator Agent Session Bridge ===")
-    print(f"Driver       : {payload['driver']} (agent={payload['agent']}, live_steer={payload['live_steer']})")
-    print(f"Source       : {payload['bridge_source'] or '(none)'}")
+    print("=== RA Coordinator Agent Session Bridges ===")
+    print(f"Mode         : {payload['coordinator_mode']} | Registered: {', '.join(all_st.keys()) or '(none)'}")
+    print(f"Bridges Dir  : {payload['bridges_dir']}")
     print(f"Contract Doc : {payload['contract_doc']}")
-    if payload["notes"]:
-        print(f"Notes        : {payload['notes']}")
-    print("Capabilities :")
-    caps = payload["capabilities"]
-    for key in BRIDGE_CAPABILITY_KEYS:
-        mark = "SUPPORTED" if caps.get(key) else "fallback (not implemented)"
-        print(f"  - {key:22s}: {mark}")
+    if req_agent:
+        show_items = [(req_agent, summary)]
+    elif all_st:
+        show_items = list(all_st.items())
+    else:
+        show_items = [("default", summary)]
+
+    for name, st in show_items:
+        print(f"\n[{name}] driver={st['driver']} agent={st['agent']} live_steer={st['live_steer']} ({st['supported_count']}/{st['total_capabilities']})")
+        print(f"  Source     : {st['bridge_source'] or '(none)'}")
+        if st.get("notes"):
+            print(f"  Notes      : {st['notes']}")
+        caps = st.get("capabilities") or {}
+        for key in BRIDGE_CAPABILITY_KEYS:
+            mark = "SUPPORTED" if caps.get(key) else "fallback (not implemented)"
+            print(f"  - {key:22s}: {mark}")
     return 0
 
 
-def cmd_bridge_test(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    """Safely verify read-only bridge intents against AGENT_BRIDGE_CONTRACT.md."""
-    bridge = build_session_bridge(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
-    cid = _resolve_conv_id(args)
+def _run_bridge_checks(bridge: AgentSessionBridge, cid: str, cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
 
     def _rec(action: str, status: str, detail: str) -> None:
@@ -970,15 +1034,51 @@ def cmd_bridge_test(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         else:
             _rec(mut_action, "SKIP", "declared unsupported (graceful fallback)")
 
-    has_fail = any(r["status"] == "FAIL" for r in results)
-    payload = {"ok": not has_fail, "driver": bridge.driver_name, "checks": results}
+    return results
+
+
+def cmd_bridge_test(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """Safely verify read-only bridge intents against AGENT_BRIDGE_CONTRACT.md."""
+    router = build_bridge_router(cfg, ag=AntigravityRuntime(), core_root=PLUGIN_ROOT)
+    req_agent = normalize_agent_kind(getattr(args, "agent", ""))
+    cid = _resolve_conv_id(args)
+
+    targets: List[tuple[str, AgentSessionBridge]] = []
+    if req_agent:
+        targets.append((req_agent, router.for_agent(req_agent)))
+    else:
+        all_names = list(router.all_statuses().keys())
+        if all_names:
+            for name in all_names:
+                targets.append((name, router.for_agent(name)))
+        else:
+            targets.append(("default", router.for_agent("")))
+
+    per_bridge: Dict[str, Dict[str, Any]] = {}
+    any_fail = False
+    for name, br in targets:
+        checks = _run_bridge_checks(br, cid, cfg)
+        br_fail = any(r["status"] == "FAIL" for r in checks)
+        if br_fail:
+            any_fail = True
+        per_bridge[name] = {"ok": not br_fail, "driver": br.driver_name, "checks": checks}
+
+    first_name = targets[0][0]
+    payload = {
+        "ok": not any_fail,
+        "driver": per_bridge[first_name]["driver"],
+        "checks": per_bridge[first_name]["checks"],
+        "bridges": per_bridge,
+    }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print("=== RA Agent Session Bridge Contract Verification ===")
-        for r in results:
-            print(f"  [{r['status']:4s}] {r['action']:22s} {r['detail']}")
-    return 1 if has_fail else 0
+        for name, item in per_bridge.items():
+            print(f"\n[{name}] (driver={item['driver']})")
+            for r in item["checks"]:
+                print(f"  [{r['status']:4s}] {r['action']:22s} {r['detail']}")
+    return 1 if any_fail else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -996,6 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--summary", default="")
     p_reg.add_argument("--phase", default="INTAKE")
     p_reg.add_argument("--conv-id", default="")
+    p_reg.add_argument("--agent", default="", help="Host Agent identifier (e.g. agy, codex, claude, trae; auto-detected if omitted)")
     p_reg.add_argument("--takeover", action="store_true")
     p_reg.set_defaults(func=cmd_register)
 
@@ -1068,10 +1169,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_occ.add_argument("--pid", type=int, default=0, help="Optional specific PID to inspect")
     p_occ.set_defaults(func=cmd_inspect_occupant)
 
-    p_msg = sub.add_parser("message", help="Send a steering directive to any Antigravity conversation via LS RPC")
-    p_msg.add_argument("--conv-id", required=True, help="Target conversationId")
+    p_msg = sub.add_parser("message", help="Send a steering directive to a target Agent session via Agent Session Bridge")
+    p_msg.add_argument("--conv-id", required=True, help="Target conversationId / session_id")
     p_msg.add_argument("--text", required=True, help="Message text to deliver")
-    p_msg.add_argument("--task-id", default="", help="Optional related task_id for audit event")
+    p_msg.add_argument("--task-id", default="", help="Optional related task_id for audit event & Agent routing")
+    p_msg.add_argument("--agent", default="", help="Optional target Agent bridge name (auto-resolved from task/conv if omitted)")
     p_msg.add_argument("--no-steer", action="store_true", help="Queue WHEN_IDLE instead of NEXT_INVOCATION")
     p_msg.set_defaults(func=cmd_message)
 
@@ -1092,11 +1194,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--keep-editor", action="store_true", help="Do not auto-close idle agent-owned Editors on unregister")
     p_un.set_defaults(func=cmd_unregister)
 
-    p_ar = sub.add_parser("archive-session", help="Archive an unbound/closed task conversation (defaults to post-IDLE via Sidecar)")
-    p_ar.add_argument("--conv-id", default="", help="Target conversationId (defaults to ANTIGRAVITY_CONVERSATION_ID)")
-    p_ar.add_argument("--task-id", default="", help="Optional completed/aborted task_id for audit trail")
+    p_ar = sub.add_parser("archive-session", help="Archive an unbound/closed task conversation (defaults to post-IDLE via Coordinator daemon)")
+    p_ar.add_argument("--conv-id", default="", help="Target conversationId (defaults to ANTIGRAVITY_CONVERSATION_ID / CLAUDE_SESSION_ID / CODEX_SESSION_ID / RA_SESSION_ID)")
+    p_ar.add_argument("--task-id", default="", help="Optional completed/aborted task_id for audit trail & Agent routing")
+    p_ar.add_argument("--agent", default="", help="Optional Agent bridge name (auto-resolved from task/conv/env if omitted)")
     p_ar.add_argument("--reason", default="", help="Audit reason (e.g. user confirmed archive after closeout)")
-    p_ar.add_argument("--now", action="store_true", help="Call ConversationService/UpdateConversation immediately instead of waiting for IDLE")
+    p_ar.add_argument("--now", action="store_true", help="Call archive_session immediately instead of waiting for IDLE")
     p_ar.set_defaults(func=cmd_archive_session)
 
     p_bd = sub.add_parser("board", help="Inspect live tasks, file scopes, overlaps, Editor processes, leases, and queue")
@@ -1115,11 +1218,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--no-open", action="store_true", help="Print URL without opening browser")
     p_ui.set_defaults(func=cmd_dashboard)
 
-    p_bs = sub.add_parser("bridge-status", help="Inspect active Agent Session Bridge driver and supported intents")
+    p_bs = sub.add_parser("bridge-status", help="Inspect registered Agent Session Bridges and their supported intents")
+    p_bs.add_argument("--agent", default="", help="Optional specific Agent bridge name (e.g. codex, claude, agy)")
     p_bs.add_argument("--json", action="store_true")
     p_bs.set_defaults(func=cmd_bridge_status)
 
-    p_bt = sub.add_parser("bridge-test", help="Run safe read-only contract verification against the active Agent Session Bridge")
+    p_bt = sub.add_parser("bridge-test", help="Run safe read-only contract verification against registered Agent Session Bridge(s)")
+    p_bt.add_argument("--agent", default="", help="Optional specific Agent bridge name to test (default: all registered)")
     p_bt.add_argument("--conv-id", default="", help="Optional session ID to test inspect_session and read_transcript_delta")
     p_bt.add_argument("--json", action="store_true")
     p_bt.set_defaults(func=cmd_bridge_test)

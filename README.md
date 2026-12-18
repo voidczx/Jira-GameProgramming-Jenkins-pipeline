@@ -3,7 +3,7 @@
 面向 ProjectRA / Zero 研发团队的一站式 AI 交付工具链，覆盖 **Jira 需求/缺陷拉取与无损附件下载 → 飞书文档/多维表导出 → 多会话 Editor/PIE 三级租约协调与防冲突护栏 → UE PIE 自动化剧本/连续拍屏验证 → Zero SVN 生产交付（含生成桩远端新鲜度核验）→ Jenkins `RA/Editor` 零 Token 后台监护与失败归因 → Jira 去技术化流转与白名单清理**。
 
 - **Antigravity (AGY) 开箱即用**：内置 `AgySessionBridge`（本地 LS RPC），完整支持防卡死自动轻推、保底 Manager 懒拉起与自动退役、空闲自动归档会话、`PreToolUse` 硬护栏，以及可选伴生插件 **`feishu-bridge`**（手机端飞书双向遥控 `/ra` `/jira` `/coord` `/use` `/approve`）。
-- **面向任意 Agent（Claude Code / Codex / Trae / 未来工具）保持同一套完整流程 + 可自补全会话桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），不预设或裁剪任何 Agent 的能力边界；所有“看门狗 ↔ 宿主 Agent”交互统一抽象为 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 中的 6 个标准意图接口，非 AGY 安装时自动生成永不被升级覆盖的 `%USERPROFILE%\.ra-task-pipeline\agent_bridge.py` 骨架，由目标 Agent 按自身真实能力自行补全（未补全项自动单项降级为飞书/看板提醒）。
+- **面向任意 Agent（Claude Code / Codex / Trae / 未来工具）保持同一套完整流程 + 多 Agent 独立可自补全会话桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），不预设或裁剪任何 Agent 的能力边界；所有“看门狗 ↔ 宿主 Agent”交互统一抽象为 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 中的 6 个标准意图接口，安装时为每个非 AGY Agent 各自独立生成永不被升级覆盖的 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<agent>.py`（如 `codex.py`、`claude.py`、`trae.py`），单机多 Agent 互不覆盖、按任务 `agent_kind` 动态路由，未补全项自动单项降级为飞书/看板提醒。
 
 ---
 
@@ -103,7 +103,8 @@ py -3 install.py update --agent agy    # 或 claude / codex / trae；保留所�
 | `jira_non_technical_comment_policy` | `true` | 是否在 `BUILD_PASSED` 要求起草面向测试/策划的去技术化评论 |
 | `archive_doc_dir` | `""` | 可选个人技术留档目录（如 `.History`），默认留空不强制要求 |
 | `standalone_daemon_autostart` | `true` | 非 AGY 模式下，首次 `ra_coord.py register/acquire` 时自动懒拉起独立守护进程 |
-| `agent_bridge_cmd` | `[]` | 可选自定义 Agent Session Bridge 命令数组（留空时 AGY 用内置驱动，非 AGY 自动加载 `<core_root>/agent_bridge.py`；详见 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md)） |
+| `agent_bridges` / `default_agent_bridge` | `{}` / `""` | 多 Agent 独立会话桥接映射（`{"codex": [...], "claude": [...]}`）与默认桥接名；留空时自动热发现 `<core_root>/agent_bridges/<agent>.py`，AGY 默认用内置 `AgySessionBridge`（详见 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md)） |
+| `agent_bridge_cmd` | `[]` | 向下兼容的旧版单桥接命令数组（当未按 `agent_bridges` 配置时作为全局默认兜底） |
 | `feishu_notify_enabled` / `feishu_profile` / `owner_open_id` | `true` / `""` / `""` | 飞书单向通知总开关、profile（空值走 active/旧布局）与接收人 |
 | `feishu_bridge` → `ra_pipeline.default_model` | `"inherit"` | 手机端 `/ra` 新建会话默认模型（可在个人 `bridge/config.json` 覆盖） |
 

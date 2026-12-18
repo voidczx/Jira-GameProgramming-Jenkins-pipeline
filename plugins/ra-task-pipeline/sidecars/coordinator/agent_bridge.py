@@ -884,39 +884,241 @@ def _resolve_console_python() -> str:
     return str(cur)
 
 
+def normalize_agent_kind(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("antigravity", "agy"):
+        return "agy"
+    if s in ("claude", "claude-code", "claude_code"):
+        return "claude"
+    if s in ("codex", "openai-codex"):
+        return "codex"
+    if s in ("trae",):
+        return "trae"
+    return s
+
+
+def detect_agent_kind(explicit: str = "", cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Resolve current Agent identifier from explicit flag -> env vars -> config fallback."""
+    if (explicit or "").strip():
+        return normalize_agent_kind(explicit)
+    env_kind = os.environ.get("RA_AGENT_KIND", "").strip()
+    if env_kind:
+        return normalize_agent_kind(env_kind)
+    if os.environ.get("CODEX_SESSION_ID", "").strip() or os.environ.get("CODEX_THREAD_ID", "").strip():
+        return "codex"
+    if os.environ.get("CLAUDE_SESSION_ID", "").strip() or os.environ.get("CLAUDECODE", "").strip():
+        return "claude"
+    if os.environ.get("TRAE_SESSION_ID", "").strip():
+        return "trae"
+    eff_cfg = cfg or {}
+    mode = str(eff_cfg.get("coordinator_mode") or "agy").strip().lower()
+    if mode != "standalone":
+        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip():
+            return "agy"
+        if mode == "agy":
+            return "agy"
+    return normalize_agent_kind(str(eff_cfg.get("default_agent_bridge") or ""))
+
+
+class BridgeRouter:
+    """Multi-Agent Session Bridge registry and per-task router.
+
+    Supports independent per-Agent bridges for a single local user:
+      - Built-in `agy` -> `AgySessionBridge` (unless overridden in `cfg["agent_bridges"]["agy"]`)
+      - Explicit per-Agent commands in `cfg["agent_bridges"]` (dict: agent_kind -> cmd)
+      - Auto-discovered drop-in scripts at `<core_root>/agent_bridges/<agent_kind>.py`
+        (e.g. `codex.py`, `claude.py`, `trae.py`, or any custom `<agent>.py`)
+      - Legacy fallback `cfg["agent_bridge_cmd"]` / `<core_root>/agent_bridge.py` under `"default"`
+    """
+
+    def __init__(
+        self,
+        cfg: Optional[Dict[str, Any]] = None,
+        *,
+        ag: Optional[AntigravityRuntime] = None,
+        core_root: Optional[Path] = None,
+        fixed_bridge: Optional[AgentSessionBridge] = None,
+    ):
+        self.cfg = cfg or {}
+        self.ag = ag
+        self.core_root = core_root or PLUGIN_ROOT
+        self._fixed_bridge = fixed_bridge
+        self._bridges: Dict[str, AgentSessionBridge] = {}
+        self._cmd_keys: Dict[str, Tuple[Tuple[str, ...], str]] = {}
+        self.refresh()
+
+    def _is_agy_mode(self) -> bool:
+        return str(self.cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+
+    def _upsert_external(self, name: str, cmd: List[str], script_path: Optional[Path]) -> None:
+        key = (tuple(cmd), str(script_path) if script_path else "")
+        existing = self._bridges.get(name)
+        if isinstance(existing, ExternalCommandSessionBridge) and self._cmd_keys.get(name) == key:
+            existing.cfg = self.cfg
+            return
+        self._bridges[name] = ExternalCommandSessionBridge(cmd, cfg=self.cfg, script_path=script_path)
+        self._cmd_keys[name] = key
+
+    def refresh(self, cfg: Optional[Dict[str, Any]] = None) -> None:
+        """Hot-discover newly added/updated per-Agent bridges without discarding unchanged caches."""
+        if cfg is not None:
+            self.cfg = cfg
+        if self._fixed_bridge is not None:
+            self._bridges = {"default": self._fixed_bridge}
+            return
+
+        active_names: set[str] = set()
+        raw_map = self.cfg.get("agent_bridges")
+        if isinstance(raw_map, dict):
+            for raw_agent, raw_cmd in raw_map.items():
+                ak = normalize_agent_kind(str(raw_agent))
+                if not ak:
+                    continue
+                cmd_parts, script_p = _parse_bridge_cmd(raw_cmd)
+                if cmd_parts:
+                    self._upsert_external(ak, cmd_parts, script_p)
+                    active_names.add(ak)
+
+        # Auto-discover <core_root>/agent_bridges/<agent>.py
+        bridges_dir = self.core_root / "agent_bridges"
+        if bridges_dir.is_dir():
+            py_exe = _resolve_console_python()
+            for fp in sorted(bridges_dir.glob("*.py")):
+                stem = fp.stem
+                if stem.startswith("_") or stem.startswith("test_") or fp.name.endswith(".example.py"):
+                    continue
+                ak = normalize_agent_kind(stem)
+                if not ak or ak in active_names:
+                    continue
+                self._upsert_external(ak, [py_exe, str(fp)], fp)
+                active_names.add(ak)
+
+        # Built-in AGY driver (strictly in agy mode; standalone mode never touches AGY LS RPC)
+        if "agy" not in active_names and self._is_agy_mode():
+            if not isinstance(self._bridges.get("agy"), AgySessionBridge):
+                self._bridges["agy"] = AgySessionBridge(ag=self.ag, cfg=self.cfg)
+            else:
+                self._bridges["agy"].cfg = self.cfg  # type: ignore[attr-defined]
+            active_names.add("agy")
+
+        # Legacy single-bridge override (`agent_bridge_cmd` or `<core_root>/agent_bridge.py`)
+        legacy_cmd, legacy_script = _parse_bridge_cmd(self.cfg.get("agent_bridge_cmd"))
+        if legacy_cmd:
+            self._upsert_external("default", legacy_cmd, legacy_script)
+            active_names.add("default")
+        else:
+            legacy_file = self.core_root / "agent_bridge.py"
+            if legacy_file.is_file():
+                self._upsert_external("default", [_resolve_console_python(), str(legacy_file)], legacy_file)
+                active_names.add("default")
+
+        # Prune removed bridges
+        for stale in list(self._bridges.keys()):
+            if stale not in active_names:
+                self._bridges.pop(stale, None)
+                self._cmd_keys.pop(stale, None)
+
+    def registered_agents(self) -> List[str]:
+        return sorted(self._bridges.keys())
+
+    def for_agent(self, agent_kind: str = "") -> AgentSessionBridge:
+        if self._fixed_bridge is not None:
+            return self._fixed_bridge
+        ak = normalize_agent_kind(agent_kind)
+        if ak and ak in self._bridges:
+            return self._bridges[ak]
+        # Explicit legacy override (`agent_bridge_cmd`) takes priority when agent_kind is unspecified or not explicitly configured
+        if self.cfg.get("agent_bridge_cmd") and "default" in self._bridges:
+            return self._bridges["default"]
+        if not ak:
+            def_name = normalize_agent_kind(str(self.cfg.get("default_agent_bridge") or ""))
+            if def_name and def_name in self._bridges:
+                return self._bridges[def_name]
+            if self._is_agy_mode() and "agy" in self._bridges:
+                return self._bridges["agy"]
+            # If only one per-Agent bridge exists, use it
+            named = [k for k in self._bridges.keys() if k != "default"]
+            if len(named) == 1:
+                return self._bridges[named[0]]
+            # If multiple per-Agent bridges exist and exactly one has implemented capabilities, prefer it
+            capable = [k for k in named if any(self._bridges[k].capabilities().values())]
+            if len(capable) == 1:
+                return self._bridges[capable[0]]
+        if "default" in self._bridges:
+            return self._bridges["default"]
+        if (not ak) and self._is_agy_mode() and "agy" in self._bridges:
+            return self._bridges["agy"]
+        target_hint = f"{self.core_root / 'agent_bridges' / f'{ak}.py'}" if ak else f"{self.core_root / 'agent_bridges'}"
+        return NullSessionBridge(
+            f"No bridge registered for agent={ak or '<unspecified>'} (expected {target_hint}); see AGENT_BRIDGE_CONTRACT.md."
+        )
+
+    def for_task(self, task: Optional[Dict[str, Any]]) -> AgentSessionBridge:
+        ak = str((task or {}).get("agent_kind") or "").strip()
+        return self.for_agent(ak)
+
+    def select_manager_bridge(self, preferred_agent: str = "") -> Tuple[str, Optional[AgentSessionBridge]]:
+        """Pick the best bridge supporting BOTH `create_session` and `send_message` for fallback Manager."""
+        if self._fixed_bridge is not None:
+            if self._fixed_bridge.supports("create_session") and self._fixed_bridge.supports("send_message"):
+                return (normalize_agent_kind(preferred_agent) or "default"), self._fixed_bridge
+            return "", None
+
+        order: List[str] = []
+        for cand in (
+            normalize_agent_kind(preferred_agent),
+            normalize_agent_kind(str(self.cfg.get("default_agent_bridge") or "")),
+            "agy" if self._is_agy_mode() else "",
+            "default",
+        ):
+            if cand and cand in self._bridges and cand not in order:
+                order.append(cand)
+        for name in sorted(self._bridges.keys()):
+            if name not in order:
+                order.append(name)
+
+        for name in order:
+            br = self._bridges[name]
+            if br.supports("create_session") and br.supports("send_message"):
+                return name, br
+        return "", None
+
+    def any_supports(self, cap: str) -> bool:
+        return any(br.supports(cap) for br in self._bridges.values())
+
+    def all_statuses(self, *, force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for name in sorted(self._bridges.keys()):
+            if force_refresh:
+                self._bridges[name].describe(force_refresh=True)
+            # Hide untouched legacy "default" only if dedicated named per-Agent bridges are present and default has 0 caps
+            st = self._bridges[name].status_summary()
+            out[name] = st
+        if len(out) > 1 and "default" in out and not self.cfg.get("agent_bridge_cmd") and out["default"]["supported_count"] == 0:
+            out.pop("default", None)
+        return out
+
+    def primary_status(self) -> Dict[str, Any]:
+        return self.for_agent("").status_summary()
+
+
+def build_bridge_router(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    ag: Optional[AntigravityRuntime] = None,
+    core_root: Optional[Path] = None,
+    fixed_bridge: Optional[AgentSessionBridge] = None,
+) -> BridgeRouter:
+    return BridgeRouter(cfg=cfg, ag=ag, core_root=core_root, fixed_bridge=fixed_bridge)
+
+
 def build_session_bridge(
     cfg: Optional[Dict[str, Any]] = None,
     *,
     ag: Optional[AntigravityRuntime] = None,
     core_root: Optional[Path] = None,
+    agent_kind: str = "",
 ) -> AgentSessionBridge:
-    """Resolve the active AgentSessionBridge from config.json and installation layout.
-
-    Precedence:
-      1. Explicit `cfg["agent_bridge_cmd"]` (custom command/script for any Agent)
-      2. `coordinator_mode == "agy"` -> built-in `AgySessionBridge` (LS RPC)
-      3. Drop-in `<core_root>/agent_bridge.py` (user/Agent-maintained local bridge)
-      4. `NullSessionBridge` (safe graceful fallback)
-    """
-    eff_cfg = cfg or {}
-    raw_cmd = eff_cfg.get("agent_bridge_cmd")
-    cmd_parts, script_p = _parse_bridge_cmd(raw_cmd)
-    if cmd_parts:
-        return ExternalCommandSessionBridge(cmd_parts, cfg=eff_cfg, script_path=script_p)
-
-    mode = str(eff_cfg.get("coordinator_mode") or "agy").strip().lower()
-    if mode == "agy":
-        return AgySessionBridge(ag=ag, cfg=eff_cfg)
-
-    root = core_root or PLUGIN_ROOT
-    local_bridge = root / "agent_bridge.py"
-    if local_bridge.is_file():
-        return ExternalCommandSessionBridge(
-            [_resolve_console_python(), str(local_bridge)],
-            cfg=eff_cfg,
-            script_path=local_bridge,
-        )
-
-    return NullSessionBridge(
-        f"No agent_bridge.py found at {local_bridge}; see AGENT_BRIDGE_CONTRACT.md to wire this Agent's session capabilities."
-    )
+    """Resolve the active AgentSessionBridge for a specific `agent_kind` (or default)."""
+    router = build_bridge_router(cfg=cfg, ag=ag, core_root=core_root)
+    return router.for_agent(agent_kind)

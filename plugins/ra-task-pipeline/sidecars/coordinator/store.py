@@ -150,6 +150,7 @@ class CoordinatorStore:
                     task_type TEXT DEFAULT 'bug',
                     task_dir TEXT DEFAULT '',
                     conv_id TEXT DEFAULT '',
+                    agent_kind TEXT NOT NULL DEFAULT '',
                     title TEXT DEFAULT '',
                     summary TEXT DEFAULT '',
                     phase TEXT DEFAULT 'INTAKE',
@@ -255,6 +256,7 @@ class CoordinatorStore:
                 CREATE TABLE IF NOT EXISTS session_archive_requests (
                     conv_id TEXT PRIMARY KEY,
                     task_id TEXT DEFAULT '',
+                    agent_kind TEXT NOT NULL DEFAULT '',
                     reason TEXT DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     requested_at REAL NOT NULL,
@@ -265,12 +267,18 @@ class CoordinatorStore:
                 CREATE INDEX IF NOT EXISTS idx_archive_req_status ON session_archive_requests(status, requested_at);
                 """
             )
-            # Safe schema migration for existing SQLite files created before newer watchdog_state columns
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(watchdog_state)").fetchall()}
-            if "pending_bg_tasks_json" not in cols:
+            # Safe schema migration for existing SQLite files
+            ws_cols = {r["name"] for r in conn.execute("PRAGMA table_info(watchdog_state)").fetchall()}
+            if "pending_bg_tasks_json" not in ws_cols:
                 conn.execute("ALTER TABLE watchdog_state ADD COLUMN pending_bg_tasks_json TEXT NOT NULL DEFAULT '{}'")
-            if "missed_sched_flag" not in cols:
+            if "missed_sched_flag" not in ws_cols:
                 conn.execute("ALTER TABLE watchdog_state ADD COLUMN missed_sched_flag INTEGER NOT NULL DEFAULT 0")
+            task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "agent_kind" not in task_cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN agent_kind TEXT NOT NULL DEFAULT ''")
+            arch_cols = {r["name"] for r in conn.execute("PRAGMA table_info(session_archive_requests)").fetchall()}
+            if "agent_kind" not in arch_cols:
+                conn.execute("ALTER TABLE session_archive_requests ADD COLUMN agent_kind TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
@@ -463,6 +471,7 @@ class CoordinatorStore:
         phase: str = "INTAKE",
         takeover: bool = False,
         feishu_handled: bool = False,
+        agent_kind: str = "",
         initial_transcript_offset: Optional[int] = None,
         initial_step_index: Optional[int] = None,
         app_data_dir: Optional[Path] = None,
@@ -471,6 +480,7 @@ class CoordinatorStore:
         tid = task_id.strip()
         cid = conv_id.strip()
         jkey = jira_key.strip().upper()
+        akind = (agent_kind or "").strip().lower()
         status = self._derive_task_status(phase)
         seed_offset = initial_transcript_offset
         seed_step = initial_step_index
@@ -526,6 +536,7 @@ class CoordinatorStore:
                         task_type = COALESCE(NULLIF(?, ''), task_type),
                         task_dir = COALESCE(NULLIF(?, ''), task_dir),
                         conv_id = ?,
+                        agent_kind = COALESCE(NULLIF(?, ''), agent_kind),
                         title = COALESCE(NULLIF(?, ''), title),
                         summary = COALESCE(NULLIF(?, ''), summary),
                         phase = ?,
@@ -534,15 +545,15 @@ class CoordinatorStore:
                         last_heartbeat_at = ?
                     WHERE task_id = ?
                     """,
-                    (jkey, task_type, task_dir, cid, title, summary, phase, status, ts, ts, tid),
+                    (jkey, task_type, task_dir, cid, akind, title, summary, phase, status, ts, ts, tid),
                 )
             else:
                 conn.execute(
                     """
-                    INSERT INTO tasks(task_id, jira_key, task_type, task_dir, conv_id, title, summary, phase, status, registered_at, updated_at, last_heartbeat_at, heartbeat_note)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                    INSERT INTO tasks(task_id, jira_key, task_type, task_dir, conv_id, agent_kind, title, summary, phase, status, registered_at, updated_at, last_heartbeat_at, heartbeat_note)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
                     """,
-                    (tid, jkey, task_type, task_dir, cid, title, summary, phase, status, ts, ts, ts),
+                    (tid, jkey, task_type, task_dir, cid, akind, title, summary, phase, status, ts, ts, ts),
                 )
 
             # Clear batch_settled_since whenever active work registers
@@ -586,6 +597,7 @@ class CoordinatorStore:
                     "jira_key": jkey,
                     "phase": phase,
                     "status": status,
+                    "agent_kind": akind,
                     "title": title,
                     "summary": summary[:200],
                     "takeover": takeover,
@@ -1863,6 +1875,7 @@ class CoordinatorStore:
                 },
                 "manager": {
                     "active_conv_id": kv_rows.get("active_manager_conv_id") or "",
+                    "agent_kind": kv_rows.get("active_manager_agent_kind") or "",
                     "spawned_at": float(kv_rows["manager_spawned_at"]) if kv_rows.get("manager_spawned_at") else None,
                     "batch_settled_since": float(kv_rows["batch_settled_since"]) if kv_rows.get("batch_settled_since") else None,
                 },
@@ -1944,17 +1957,42 @@ class CoordinatorStore:
         finally:
             conn.close()
 
+    def resolve_agent_kind(self, *, task_id: str = "", conv_id: str = "") -> str:
+        """Look up recorded agent_kind for a task_id or conv_id (including closed tasks)."""
+        tid = (task_id or "").strip()
+        cid = (conv_id or "").strip()
+        if not (tid or cid):
+            return ""
+        conn = self._connect()
+        try:
+            if tid:
+                row = conn.execute("SELECT agent_kind FROM tasks WHERE task_id = ? LIMIT 1", (tid,)).fetchone()
+                if row and str(row["agent_kind"] or "").strip():
+                    return str(row["agent_kind"]).strip().lower()
+            if cid:
+                row = conn.execute(
+                    "SELECT agent_kind FROM tasks WHERE conv_id = ? AND agent_kind != '' ORDER BY updated_at DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                if row and str(row["agent_kind"] or "").strip():
+                    return str(row["agent_kind"]).strip().lower()
+            return ""
+        finally:
+            conn.close()
+
     def request_session_archive(
         self,
         *,
         conv_id: str,
         task_id: str = "",
+        agent_kind: str = "",
         reason: str = "",
         requested_at: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = float(requested_at) if requested_at is not None else now_ts()
         cid = (conv_id or "").strip()
         tid = (task_id or "").strip()
+        akind = (agent_kind or "").strip().lower()
         rsn = (reason or "user confirmed session archive").strip()
         conn = self._connect()
         try:
@@ -1964,12 +2002,26 @@ class CoordinatorStore:
                 conn.execute("ROLLBACK")
                 return {**gate, "status": "BLOCKED_UNBOUND"}
 
+            if not akind:
+                if tid:
+                    r = conn.execute("SELECT agent_kind FROM tasks WHERE task_id = ? LIMIT 1", (tid,)).fetchone()
+                    if r and r["agent_kind"]:
+                        akind = str(r["agent_kind"]).strip().lower()
+                if not akind and cid:
+                    r = conn.execute(
+                        "SELECT agent_kind FROM tasks WHERE conv_id = ? AND agent_kind != '' ORDER BY updated_at DESC LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if r and r["agent_kind"]:
+                        akind = str(r["agent_kind"]).strip().lower()
+
             conn.execute(
                 """
-                INSERT INTO session_archive_requests(conv_id, task_id, reason, status, requested_at, processed_at, attempts, last_error)
-                VALUES(?, ?, ?, 'PENDING', ?, NULL, 0, '')
+                INSERT INTO session_archive_requests(conv_id, task_id, agent_kind, reason, status, requested_at, processed_at, attempts, last_error)
+                VALUES(?, ?, ?, ?, 'PENDING', ?, NULL, 0, '')
                 ON CONFLICT(conv_id) DO UPDATE SET
                     task_id = COALESCE(NULLIF(excluded.task_id, ''), session_archive_requests.task_id),
+                    agent_kind = COALESCE(NULLIF(excluded.agent_kind, ''), session_archive_requests.agent_kind),
                     reason = excluded.reason,
                     status = 'PENDING',
                     requested_at = excluded.requested_at,
@@ -1977,7 +2029,7 @@ class CoordinatorStore:
                     attempts = 0,
                     last_error = ''
                 """,
-                (cid, tid, rsn, ts),
+                (cid, tid, akind, rsn, ts),
             )
             self._record_event_tx(
                 conn,
@@ -1985,7 +2037,7 @@ class CoordinatorStore:
                 f"Queued post-idle archive for conv {cid[:8]}" + (f" (task={tid})" if tid else ""),
                 task_id=tid,
                 conv_id=cid,
-                payload={"reason": rsn},
+                payload={"reason": rsn, "agent_kind": akind},
                 handled=1,
             )
             conn.execute("COMMIT")
@@ -1994,6 +2046,7 @@ class CoordinatorStore:
                 "status": "PENDING_IDLE",
                 "conv_id": cid,
                 "task_id": tid,
+                "agent_kind": akind,
                 "reason": rsn,
                 "requested_at": ts,
             }

@@ -4,15 +4,24 @@
 
 ---
 
-## 1. 接入位置与升级安全
+## 1. 多 Agent 独立接入与升级安全
 
-- **默认位置**：安装器首次安装时会在 `<core_root>/agent_bridge.py`（非 AGY 默认 `%USERPROFILE%\.ra-task-pipeline\agent_bridge.py`）生成一份模板文件。
-- **升级永不覆盖**：后续执行 `install.py update` 时，**绝不会覆盖**你已补全的 `agent_bridge.py`。
-- **任意语言自定义**：如需使用 Node / PowerShell / Go / 独立二进制替代 Python，可在 `<core_root>/config.json` 中配置：
+单一开发者在同一台机器上可以**同时为多个 AI Agent 各自独立配置会话桥接**（互不覆盖，单协调器守护进程按任务的 `agent_kind` 动态路由）：
+
+- **Antigravity (AGY)**：内置 `AgySessionBridge`（本地 LS RPC）直接开箱即用，无需编写脚本；也支持在 `config.json` 中用 `agent_bridges.agy` 显式覆盖。
+- **非 AGY Agent 专属桥接目录（推荐，自动热发现）**：安装器为每个选中的非 AGY Agent 在 `<core_root>/agent_bridges/<agent>.py` 独立生成一份模板骨架（例如 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\codex.py`、`claude.py`、`trae.py`，你也可以手动新增任意 `<custom_agent>.py`）。
+- **升级永不覆盖**：后续执行 `install.py update` 时，**绝不会覆盖** `agent_bridges/` 目录下的任何文件（以及旧版 `agent_bridge.py`）。
+- **任意语言自定义（`config.json`）**：如需用 Node / PowerShell / Go / 独立二进制为某个或多个 Agent 提供桥接，可在 `<core_root>/config.json` 的 `agent_bridges` 字典中按 Agent 分别映射：
   ```json
-  "agent_bridge_cmd": ["pwsh", "-File", "C:\\path\\to\\my_bridge.ps1"]
+  "agent_bridges": {
+    "codex": ["pwsh", "-File", "C:\\path\\to\\codex_bridge.ps1"],
+    "claude": ["node", "C:\\path\\to\\claude_bridge.js"]
+  },
+  "default_agent_bridge": "codex"
   ```
-- **热生效**：修改 `agent_bridge.py` 后，运行中的看门狗会在 15 秒内按文件 `mtime` 自动重新探测能力，无需重启。
+  （同时向下兼容旧版单桥接字段 `agent_bridge_cmd` 与 `<core_root>/agent_bridge.py`。）
+- **任务级精确路由**：任务注册与里程碑同步时自动按 `--agent <name>` → `$env:RA_AGENT_KIND` → 宿主环境变量（`ANTIGRAVITY_*` / `CODEX_SESSION_ID` / `CLAUDE_SESSION_ID` / `TRAE_SESSION_ID`）→ `default_agent_bridge` 写入 `tasks.agent_kind`；看门狗的巡检、轻推、归档全部精确发给该任务对应的 Agent 桥接器；保底 Manager 自动优先选同 Agent 桥接，若该 Agent 未实现 `create_session` + `send_message` 则可自动回退到本机其他已实现该能力的 Agent 桥接（无可用桥接时直转飞书/看板）。
+- **热生效**：新增或修改 `agent_bridges/<agent>.py` 后，运行中的看门狗会在下一轮巡检 / 15 秒内按文件 `mtime` 自动发现并刷新能力，无需重启。
 - **单项优雅降级**：6 项意图彼此独立——**你能安全实现几项就实现几项**；未实现的意图保持返回 `{"ok": false, "supported": false}`，看门狗会自动将对应环节降级为飞书提醒 / 看板提示，绝不影响其他已实现的能力。
 
 ---
@@ -161,11 +170,12 @@
 
 当你作为宿主 Agent 首次部署或希望补全本机桥接能力时，按以下 3 步执行：
 1. **探测自身真实能力**：检查你当前环境的 CLI 子命令、会话 ID 环境变量、本地会话存储路径与归档/恢复行为（不要凭记忆猜测，实际跑 `--help` 核实）。
-2. **编辑 `<core_root>/agent_bridge.py`**：仅实现你核实可安全工作的意图，把 `AGENT_NAME` 改为你的名称，并在 `CAPABILITIES` 中把对应项置为 `True`（对写操作/高风险动作先向用户说明策略并获确认）。
+2. **仅编辑你自己的专属桥接文件 `<core_root>/agent_bridges/<your_agent>.py`**（如 `codex.py` / `claude.py` / `trae.py`，切勿改动其他 Agent 的桥接文件）：仅实现你核实可安全工作的意图，确认 `AGENT_NAME` 为你的名称，并在 `CAPABILITIES` 中把对应项置为 `True`（对写操作/高风险动作先向用户说明策略并获确认）。
 3. **运行内置自检**：
    ```powershell
    $COORD = "$env:USERPROFILE\.ra-task-pipeline\scripts\ra_coord.py"
-   py -3 $COORD bridge-status
-   py -3 $COORD bridge-test --conv-id "<你的当前会话ID>"
+   py -3 $COORD bridge-status                     # 查看本机全部已注册 Agent 桥接
+   py -3 $COORD bridge-status --agent <your_agent>
+   py -3 $COORD bridge-test --agent <your_agent> --conv-id "<你的当前会话ID>"
    ```
-   确认 `describe` 及已实现的只读意图均返回 `PASS`，且监控看板（`monitor.bat`）正确亮起对应能力绿灯。
+   确认 `describe` 及已实现的只读意图均返回 `PASS`，且监控看板（`monitor.bat`）中你对应的 Agent 桥接行正确亮起对应能力绿灯。
