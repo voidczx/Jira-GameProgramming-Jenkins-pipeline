@@ -56,15 +56,16 @@ py -3 install.py install --agent "<custom_name>" --skills-dir "<AgentSkillsDir>"
 
 ---
 
-## 第 2.5 步（可选，面向 Codex / 其他非 AGY Agent）：按意图契约独立自补全专属会话桥接 (`agent_bridges/<agent>.py`)
+## 第 2.5 步（可选，仅面向自定义第三方 Agent）：按意图契约独立自补全专属会话桥接 (`agent_bridges/<agent>.py`)
 
-`ra-task-pipeline` 保留完整的协调器、看门狗、保底大脑与会话归档流程（不再为非 AGY 裁剪），且**支持单机多 Agent 独立配置**——所有“看门狗 ↔ 宿主 Agent 会话”的交互均收敛在 **`%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`** 的 6 个标准「自然语言意图 → JSON 执行」接口中：
+`ra-task-pipeline` 保留完整的协调器、看门狗、保底大脑与会话归档流程，且**支持单机多 Agent 独立配置**——所有“看门狗 ↔ 宿主 Agent 会话”的交互均收敛在 **`%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`** 的 6 个标准「自然语言意图 → JSON 执行」接口中：
 
-- 若你是 **Antigravity (AGY)**：内置 `AgySessionBridge` 驱动直接可用，跳过本步。
-- 若你是 **Codex 或其他任意 Agent**：
+- 若你是 **Antigravity (AGY)**：内置 `AgySessionBridge` 驱动开箱即用，跳过本步。
+- 若你是 **Codex 桌面版**：安装器已自动部署内置 **Codex Desktop 6/6 完整预置桥接**（`%USERPROFILE%\.ra-task-pipeline\agent_bridges\codex.py`，升级绝不覆盖你的个人修改）；在 Codex 桌面会话内首次 `register`/`acquire` 时会自动把守护进程对齐到桌面 MCP 管道，无需手工编写桥接，直接执行 `bridge-status --agent codex` / `bridge-test --agent codex --conv-id "$env:CODEX_THREAD_ID"` 即可自检。
+- 若你是 **其他任意自定义 Agent**：
   1. 阅读 `%USERPROFILE%\.ra-task-pipeline\AGENT_BRIDGE_CONTRACT.md`；
   2. 自行实测当前环境下你真实具备的 CLI / 会话日志 / 归档与恢复能力（不要猜测）；
-  3. 向用户确认安全边界后，**仅编辑属于你自己的桥接文件 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<your_agent>.py`**（如 `codex.py`，与其他 Agent 完全隔离且升级永不覆盖；也可在 `config.json` 的 `agent_bridges` 字典指定任意语言命令），补全你能安全实现的意图并在 `CAPABILITIES` 中置为 `True`；暂不具备的保持 `False`（看门狗自动单项降级为飞书/看板提醒）；
+  3. 向用户确认安全边界后，**仅编辑属于你自己的桥接文件 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<your_agent>.py`**（与其他 Agent 完全隔离且升级永不覆盖；也可在 `config.json` 的 `agent_bridges` 字典指定任意语言命令），补全你能安全实现的意图并在 `CAPABILITIES` 中置为 `True`；暂不具备的保持 `False`（看门狗自动单项降级为飞书/看板提醒）；
   4. 运行自检确认契约合规：
      ```powershell
      py -3 "$env:USERPROFILE\.ra-task-pipeline\scripts\ra_coord.py" bridge-status --agent <your_agent>

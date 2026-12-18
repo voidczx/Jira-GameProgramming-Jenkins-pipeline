@@ -86,6 +86,7 @@ def _resolve_conv_id(args: argparse.Namespace, st: Dict[str, Any]) -> str:
         getattr(args, "conv_id", ""),
         str(st.get("conversation_id") or ""),
         os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""),
+        os.environ.get("CODEX_THREAD_ID", ""),
         os.environ.get("CLAUDE_SESSION_ID", ""),
         os.environ.get("CODEX_SESSION_ID", ""),
         os.environ.get("RA_SESSION_ID", ""),

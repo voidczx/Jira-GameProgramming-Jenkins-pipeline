@@ -3,7 +3,7 @@
 面向 ProjectRA / Zero 研发团队的一站式 AI 交付工具链，覆盖 **Jira 需求/缺陷拉取与无损附件下载 → 飞书文档/多维表导出 → 多会话 Editor/PIE 三级租约协调与防冲突护栏 → UE PIE 自动化剧本/连续拍屏验证 → Zero SVN 生产交付（含生成桩远端新鲜度核验）→ Jenkins `RA/Editor` 零 Token 后台监护与失败归因 → Jira 去技术化流转与白名单清理**。
 
 - **Antigravity (AGY) 开箱即用**：内置 `AgySessionBridge`（本地 LS RPC），完整支持防卡死自动轻推、保底 Manager 懒拉起与自动退役、空闲自动归档会话、`PreToolUse` 硬护栏，以及可选伴生插件 **`feishu-bridge`**（手机端飞书双向遥控 `/ra` `/jira` `/coord` `/use` `/approve`）。
-- **内置 Codex 预设 + 面向任意 Agent 的多 Agent 独立可自补全会话桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），不预设或裁剪任何 Agent 的能力边界；所有“看门狗 ↔ 宿主 Agent”交互统一抽象为 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 中的 6 个标准意图接口，安装时为每个非 AGY Agent 各自独立生成永不被升级覆盖的 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\<agent>.py`（如 `codex.py`，其他 Agent 也可通过 `--skills-dir` 独立接入），单机多 Agent 互不覆盖、按任务 `agent_kind` 动态路由，未补全项自动单项降级为飞书/看板提醒。
+- **Codex 桌面版开箱即用 + 面向任意 Agent 的多 Agent 独立可扩展桥接层**：零侵入安装到用户全局目录（绝不污染 `C:\Zero\.agents\skills\` SVN），**内置开箱即用的 Codex Desktop 6/6 完整会话桥接预设**（`agent_bridges/codex.py`，桌面会话内运行自动通过内置 Desktop MCP 解锁状态巡检、IDLE 唤醒、保底大脑、安全归档、增量日志监控与原生子 Agent 等租，首次在桌面内注册/申请租约时自动同步守护进程管道上下文）；同时保留 [AGENT_BRIDGE_CONTRACT.md](plugins/ra-task-pipeline/AGENT_BRIDGE_CONTRACT.md) 6 项意图契约供其他任意 Agent 通过 `--skills-dir` + `agent_bridges/<agent>.py` 独立接入，升级永不覆盖个人修改。
 
 ---
 
@@ -16,7 +16,7 @@
    - **免手装 Python（零外溢私有隔离兜底）**：`install_gui.bat` 启动前会自动探测本机 Python 3.10+（及内置 `sqlite3`）；若同事本机未装 Python 或版本不符，会自动拉取官方绿色版 Python 3.12.10（约 11 MB，SHA-256 校验）解压至 `%LOCALAPPDATA%\ra-task-pipeline\python\` 并**仅限本流水线使用**（绝不修改 `PATH`、绝不写注册表、绝不覆盖或影响本机其他 Python），同时在安装向导顶部显示明确提示，后续 Sidecar / Hook / Skills / 监控台全链路自动绑定到此私有运行时；
    - 自动探测本机环境与 `Binaries\Win64\` 最新 UE 构建方式；
    - 选中 **AGY** 时动态展开可选的 `feishu-bridge` 飞书 Bot 远程控制配置（含活跃长连接冲突预警）；
-   - 选中 **Codex** 时自动展开 Standalone 独立守护进程、专属 `agent_bridges\codex.py` 桥接骨架与“创建桌面监控快捷方式”选项；
+   - 选中 **Codex** 时自动部署内置 **Codex Desktop 6/6 完整会话桥接预设**（`agent_bridges\codex.py`）、Standalone 独立守护进程与“创建桌面监控快捷方式”选项；
    - 内置 **环境体检 (Doctor)** 页签（支持 `--live` 实测在线鉴权）与安全卸载区域。
 2. **独立看门狗 / 协调器实时监控面板**（装完后脱离本仓库独立使用）：
    - **安装目录快捷入口**：

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -65,6 +66,7 @@ def _resolve_conv_id(args: argparse.Namespace) -> str:
     for raw in (
         getattr(args, "conv_id", ""),
         os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""),
+        os.environ.get("CODEX_THREAD_ID", ""),
         os.environ.get("CLAUDE_SESSION_ID", ""),
         os.environ.get("CODEX_SESSION_ID", ""),
         os.environ.get("RA_SESSION_ID", ""),
@@ -75,12 +77,19 @@ def _resolve_conv_id(args: argparse.Namespace) -> str:
     return ""
 
 
+def _current_codex_pipe_hash() -> str:
+    pipe_val = os.environ.get("CODEX_APP_TOOLS_PIPE_PATH", "").strip()
+    if not pipe_val:
+        return ""
+    return hashlib.sha256(pipe_val.encode("utf-8")).hexdigest()[:16]
+
+
 def _maybe_autostart_standalone_daemon(
     store: CoordinatorStore,
     cfg: Dict[str, Any],
     args: argparse.Namespace,
 ) -> bool:
-    """In standalone mode, lazily launch the lightweight background coordinator if offline."""
+    """In standalone mode, lazily launch (or refresh desktop pipe env of) the background coordinator."""
     if str(cfg.get("coordinator_mode") or "agy").strip().lower() != "standalone":
         return False
     if not bool(cfg.get("standalone_daemon_autostart", True)):
@@ -97,8 +106,28 @@ def _maybe_autostart_standalone_daemon(
         board = store.get_board(include_closed=False)
         d = board.get("daemon") or {}
         cur_pid = int(d.get("pid") or 0)
-        if bool(d.get("alive")) and _pid_is_alive(cur_pid):
-            return False
+        cur_alive = bool(d.get("alive")) and _pid_is_alive(cur_pid)
+        cur_pipe_hash = _current_codex_pipe_hash()
+        stored_pipe_hash = store.get_kv("daemon_codex_pipe_hash", "")
+        if cur_alive:
+            # If invoked from a live Codex Desktop session whose MCP pipe differs from the running daemon's
+            # (e.g. daemon started from install_gui.bat or prior Codex Desktop instance), recycle cleanly so
+            # the standalone daemon inherits live Desktop MCP context for full 6/6 bridge capabilities.
+            if not cur_pipe_hash or cur_pipe_hash == stored_pipe_hash:
+                return False
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(cur_pid), "/F"],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=_CREATE_NO_WINDOW,
+                    )
+                else:
+                    os.kill(cur_pid, signal.SIGTERM)
+                store.set_kv("daemon_heartbeat_at", "0")
+            except Exception:
+                return False
         cmd = [sys.executable, str(daemon_main), "--mode", "standalone"]
         if getattr(args, "config", ""):
             cmd.extend(["--config", str(args.config)])
@@ -538,6 +567,7 @@ def cmd_archive_session(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     daemon_alive = bool((board.get("daemon") or {}).get("alive"))
     self_cid = (
         os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CODEX_THREAD_ID", "")
         or os.environ.get("CLAUDE_SESSION_ID", "")
         or os.environ.get("CODEX_SESSION_ID", "")
         or os.environ.get("RA_SESSION_ID", "")

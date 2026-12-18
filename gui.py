@@ -468,14 +468,14 @@ GUI_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="choice-card agent-card" data-agent="codex">
           <div class="choice-head"><span class="choice-title"><span class="sel-mark box">✓</span><span>Codex</span></span><span class="badge-group" id="badge-codex"><span class="pill muted-pill">探测中</span></span></div>
-          <div class="muted">全局 Skills (<code>~/.codex/skills</code>) + 专属 <code>agent_bridges/codex.py</code> + 独立 Standalone 看门狗</div>
+          <div class="muted">全局 Skills (<code>~/.codex/skills</code>) + <strong>内置 Codex Desktop 6/6 会话桥接预设</strong> + 独立 Standalone 看门狗</div>
         </div>
       </div>
 
       <!-- Non-AGY Standalone Daemon & Skills Section (coupled to codex selection) -->
       <div id="sec-non-agy" class="subcard hidden">
         <h3>🛡️ Codex / 通用 Agent 专属配置：独立看门狗守护进程 &amp; 全局 Skills</h3>
-        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，在 <code>%USERPROFILE%\.ra-task-pipeline\agent_bridges\</code> 独立生成永不被升级覆盖的 <code>codex.py</code> 会话桥接骨架（供 Codex 按 <code>AGENT_BRIDGE_CONTRACT.md</code> 自行补全能力）以及 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。其他支持 Skills 的 Agent 也可通过 CLI <code>--agent &lt;name&gt; --skills-dir &lt;dir&gt;</code> 独立接入。</div>
+        <div class="muted" style="margin-bottom:10px;">保留完整协调器与看门狗流程，自动在 <code>%USERPROFILE%\.ra-task-pipeline\agent_bridges\codex.py</code> 写入<strong>开箱即用的 Codex Desktop 完整预设桥接</strong>（支持桌面 MCP 状态查询、IDLE 唤醒、保底大脑、安全归档、日志巡检与原生子 Agent 等租；升级不覆盖个人修改），并生成 <code>monitor.bat</code> / <code>daemon_*.bat</code> 快捷入口。其他支持 Skills 的 Agent 也可通过 CLI <code>--agent &lt;name&gt; --skills-dir &lt;dir&gt;</code> 独立接入。</div>
         <div class="grid-2">
           <div>
             <label class="check" style="margin-top:4px;">

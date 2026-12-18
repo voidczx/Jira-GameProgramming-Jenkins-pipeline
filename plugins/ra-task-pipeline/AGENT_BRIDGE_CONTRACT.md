@@ -9,7 +9,8 @@
 单一开发者在同一台机器上可以**同时为多个 AI Agent 各自独立配置会话桥接**（互不覆盖，单协调器守护进程按任务的 `agent_kind` 动态路由）：
 
 - **Antigravity (AGY)**：内置 `AgySessionBridge`（本地 LS RPC）直接开箱即用，无需编写脚本；也支持在 `config.json` 中用 `agent_bridges.agy` 显式覆盖。
-- **非 AGY Agent 专属桥接目录（推荐，自动热发现）**：安装器为每个选中的非 AGY Agent 在 `<core_root>/agent_bridges/<agent>.py` 独立生成一份模板骨架（例如 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\codex.py`、`claude.py`、`trae.py`，你也可以手动新增任意 `<custom_agent>.py`）。
+- **Codex 桌面版（内置完整预设）**：安装器自动将内置的 `presets/codex_bridge.py` 部署到 `%USERPROFILE%\.ra-task-pipeline\agent_bridges\codex.py`（支持全部 6/6 桌面 MCP 能力 + 原生子 Agent `codex.py acquire` 本地等租，并自动按 `config.json` 的 `project_root` 适配任意盘符工作区；若你此前已手工修改过 `codex.py`，升级时绝不覆盖）。
+- **其他非 AGY Agent 专属桥接目录（推荐，自动热发现）**：安装器会为其他自定义 Agent 在 `<core_root>/agent_bridges/<agent>.py` 独立生成模板骨架（你也可以手动新增任意 `<custom_agent>.py`）。
 - **升级永不覆盖**：后续执行 `install.py update` 时，**绝不会覆盖** `agent_bridges/` 目录下的任何文件（以及旧版 `agent_bridge.py`）。
 - **任意语言自定义（`config.json`）**：如需用 Node / PowerShell / Go / 独立二进制为某个或多个 Agent 提供桥接，可在 `<core_root>/config.json` 的 `agent_bridges` 字典中按 Agent 分别映射：
   ```json

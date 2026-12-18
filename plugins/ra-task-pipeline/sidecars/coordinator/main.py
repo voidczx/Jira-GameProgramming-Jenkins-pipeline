@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -166,7 +167,17 @@ def main(argv: list[str] | None = None) -> int:
 
     poll_sec = max(3, int(cfg_reloader.cfg.get("coordinator_poll_sec", 10)))
     eff_mode = "standalone" if daemon.is_standalone() else "agy"
-    logger.info("RA Coordinator started (mode=%s, pid=%s, db=%s, poll=%ss)", eff_mode, os.getpid(), db_path, poll_sec)
+    pipe_val = os.environ.get("CODEX_APP_TOOLS_PIPE_PATH", "").strip()
+    pipe_hash = hashlib.sha256(pipe_val.encode("utf-8")).hexdigest()[:16] if pipe_val else ""
+    store.set_kv("daemon_codex_pipe_hash", pipe_hash)
+    logger.info(
+        "RA Coordinator started (mode=%s, pid=%s, db=%s, poll=%ss, codex_desktop_pipe=%s)",
+        eff_mode,
+        os.getpid(),
+        db_path,
+        poll_sec,
+        bool(pipe_hash),
+    )
 
     first = True
     while not stop_event.is_set():

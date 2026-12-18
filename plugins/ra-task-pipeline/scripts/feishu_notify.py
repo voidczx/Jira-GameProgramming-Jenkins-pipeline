@@ -561,6 +561,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.conv_id
         or (task_state.get("conversation_id") if task_state else "")
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CODEX_THREAD_ID", "")
         or os.environ.get("CLAUDE_SESSION_ID", "")
         or os.environ.get("CODEX_SESSION_ID", "")
         or os.environ.get("RA_SESSION_ID", "")

@@ -712,12 +712,20 @@ def _adapt_markdown_paths(
             else f"（支持多 Agent 独立接入：每个 Agent 各自维护 `{core_str}\\agent_bridges\\<agent>.py`，互不覆盖）"
         )
         if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
-            standalone_banner = (
-                "\n> **通用 Agent 运行与独立会话桥接说明（由 `install.py` 自动适配路径）**：\n"
-                "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
-                f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `{bridge_full}` 接入{agent_env_tip}（契约见 `{contract_full}`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
-                f"> - 可随时运行 `py -3 $COORD bridge-status{agent_flag}` / `bridge-test{agent_flag}` 查看或自检本机已补全的会话桥接能力。\n"
-            )
+            if agent_name == "codex":
+                standalone_banner = (
+                    "\n> **Codex 桌面版运行与内置会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                    "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程，首次 `ra_coord.py register/acquire` 会自动在当前桌面会话环境下懒拉起（或刷新接管）后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
+                    f"> - **已内置预置 Codex 桌面版桥接** `{bridge_full}`（`AGENT_BRIDGE_CONTRACT.md` 位于 `{contract_full}`）：在 Codex 桌面会话内执行时自动通过内置 Desktop MCP 解锁全部 6/6 能力（状态查询、列表、IDLE 根线程投递、保底大脑创建、安全归档、增量日志巡检），并支持原生子 Agent 单命令等租（`py -3 \"{bridge_full}\" acquire ...`，详见 `coordinator-protocol.md`）；\n"
+                    "> - 注册、接管和同步任务时会自动读取 `$env:CODEX_THREAD_ID`（也可显式传 `--agent codex --conv-id $env:CODEX_THREAD_ID`）；可随时运行 `py -3 $COORD bridge-status --agent codex` / `bridge-test --agent codex` 自检。\n"
+                )
+            else:
+                standalone_banner = (
+                    "\n> **通用 Agent 运行与独立会话桥接说明（由 `install.py` 自动适配路径）**：\n"
+                    "> - 本流水线保留完整的协调器、看门狗、保底大脑与会话归档流程（不再按 Agent 裁剪能力），首次 `ra_coord.py register/acquire` 会自动懒拉起后台守护进程（也可用 `py -3 $COORD daemon start|status|stop` 管理）；\n"
+                    f"> - 看门狗与本宿主 Agent 的会话交互通过专属桥接文件 `{bridge_full}` 接入{agent_env_tip}（契约见 `{contract_full}`）：**已实现的意图自动启用，未实现的意图自动平滑降级为飞书/看板提醒**；\n"
+                    f"> - 可随时运行 `py -3 $COORD bridge-status{agent_flag}` / `bridge-test{agent_flag}` 查看或自检本机已补全的会话桥接能力。\n"
+                )
             marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
             if marker in text:
                 text = text.replace(marker, marker + "\n" + standalone_banner, 1)
@@ -730,6 +738,33 @@ def _adapt_markdown_paths(
                 lambda _m: coord_repl,
                 text,
             )
+        elif agent_name == "codex" and (rel_low.endswith("coordinator-protocol.md")):
+            eff_proj_disp = norm_proj or r"C:\Zero"
+            reg_marker = "## 1. 任务登记与复用规则（独立调用 vs 流水线调用）"
+            codex_reg_note = (
+                "\n**Codex 桌面版**：登记、接管和同步时显式绑定实际执行者，支持时传 `--agent codex --conv-id $env:CODEX_THREAD_ID`。"
+                "原生子 Agent 的 `CODEX_SESSION_ID` 可能指向父会话（CLI 默认优先读取 `CODEX_THREAD_ID`）。"
+                "只有子 Agent 自己已登记的任务才走下文的子 Agent 等租入口，不能使用父任务的租约。\n"
+            )
+            if reg_marker in text and codex_reg_note.strip() not in text:
+                text = text.replace(reg_marker, reg_marker + "\n" + codex_reg_note, 1)
+
+            seq_marker = "### 标准租约操作序列"
+            codex_subagent_sec = (
+                "### Codex 桌面版原生子 Agent 的申请与等待\n\n"
+                f"通过 `spawn_agent` 创建的子 Agent 由父会话管理。桌面应用无法直接唤醒已结束轮次的子 Agent。子 Agent 在 `{eff_proj_disp}` 运行以下**单条命令**替代标准序列第 1 步，按实际需求选租约级别。\n\n"
+                "```powershell\n"
+                f"$bridge = \"{bridge_full}\"\n"
+                "py -3 $bridge acquire --task-id \"<slug>\" --mode PIE_EXCLUSIVE --purpose \"before 复现取证\"\n"
+                "```\n\n"
+                "- 桥接委托 `ra_coord.py acquire` 申请一次。入队后在原命令中等待，**保持本轮和该进程运行**。工具返回 `session_id` 时，在同一个 `functions.exec` 脚本内循环等待该进程退出，使用 `tools.write_stdin` 传空 `chars` 并设置长等待时间。若外层脚本挂起，用 `functions.wait` 继续等待。避免模型轮询看板、重复申请和提前进入 IDLE。\n"
+                "- 只有退出码 0、`status=GRANTED` 且租约仍有效时才继续。沿用下文第 3 至 5 步登记编辑器、续约和释放。退出码 5 沿用原有占用升级流程。取消、解绑、转人工、过期或无法验证时停止使用资源。\n"
+                "- 如果此前已通过标准命令收到 `QUEUED`，或原等待进程意外退出，核对当前任务与看板后，在上述子 Agent 命令追加 `--queue-id <原队列号>`，只接续该队列。若子 Agent 已结束本轮，须由父会话先用 `followup_task` 继续原子任务。不得使用已释放或其他任务的租约。\n\n"
+                "### 标准租约操作序列\n\n"
+                "独立桌面会话和其他宿主使用完整序列。Codex 原生子 Agent 依照上节申请与等待，跳过下列第 1 步及第 2 步的 IDLE 等待方式。"
+            )
+            if seq_marker in text and "### Codex 桌面版原生子 Agent 的申请与等待" not in text:
+                text = text.replace(seq_marker, codex_subagent_sec, 1)
 
     # When running on isolated private Python (or system Python without `py.exe`), rewrite `py -3 ` invocations in all Markdown docs
     eff_py = (python_cli or "py -3").strip()
@@ -753,18 +788,52 @@ def _is_excluded_rel(rel: str, exclude_rel: set[str]) -> bool:
     return False
 
 
+def _is_untouched_bridge_stub(path: Path) -> bool:
+    """True iff `path` is still an unedited 0/6 template generated from agent_bridge.example.py."""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return (
+        "Template scaffold only; ask your AI Agent to implement supported intents per AGENT_BRIDGE_CONTRACT.md." in txt
+        and '"inspect_session": False,' in txt
+        and '"list_sessions": False,' in txt
+        and '"send_message": False,' in txt
+        and '"create_session": False,' in txt
+        and '"archive_session": False,' in txt
+        and '"read_transcript_delta": False,' in txt
+    )
+
+
 def _scaffold_agent_bridge(
     core_dst: Path,
     agent_name: str,
     *,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
-    """Scaffold an independent per-Agent bridge at <core_dst>/agent_bridges/<agent_name>.py (never overwrites)."""
+    """Scaffold an independent per-Agent bridge at <core_dst>/agent_bridges/<agent_name>.py (never overwrites user edits).
+
+    Uses a built-in full preset from `presets/<agent_name>_bridge.py` when available (e.g. `codex`),
+    upgrading untouched 0/6 template stubs automatically while strictly preserving any customized file.
+    """
     bridges_dir = core_dst / "agent_bridges"
     bridge_dst = bridges_dir / f"{agent_name}.py"
+    preset_src = SRC_PIPELINE / "presets" / f"{agent_name}_bridge.py"
     bridge_tmpl = SRC_PIPELINE / "agent_bridge.example.py"
+
     if bridge_dst.is_file():
+        if preset_src.is_file() and _is_untouched_bridge_stub(bridge_dst):
+            if not dry_run:
+                shutil.copy2(preset_src, bridge_dst)
+            return {"agent": agent_name, "path": str(bridge_dst), "action": "upgraded_from_stub", "preset": True}
         return {"agent": agent_name, "path": str(bridge_dst), "action": "preserved"}
+
+    if preset_src.is_file():
+        if not dry_run:
+            bridges_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(preset_src, bridge_dst)
+        return {"agent": agent_name, "path": str(bridge_dst), "action": "scaffolded_preset", "preset": True}
+
     if not bridge_tmpl.is_file():
         return {"agent": agent_name, "path": str(bridge_dst), "action": "skipped_missing_template"}
     if not dry_run:
@@ -773,7 +842,7 @@ def _scaffold_agent_bridge(
         rendered = raw.replace('AGENT_NAME = "unconfigured"', f'AGENT_NAME = "{agent_name}"', 1)
         rendered = rendered.replace("local agent_bridge.py", f"agent_bridges/{agent_name}.py")
         bridge_dst.write_text(rendered, encoding="utf-8", newline="\n")
-    return {"agent": agent_name, "path": str(bridge_dst), "action": "scaffolded"}
+    return {"agent": agent_name, "path": str(bridge_dst), "action": "scaffolded", "preset": False}
 
 
 def _compute_sync_diff(

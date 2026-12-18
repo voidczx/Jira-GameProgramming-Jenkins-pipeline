@@ -399,6 +399,7 @@ def cmd_init(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     conv_id = (
         args.conv_id
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CODEX_THREAD_ID", "")
         or os.environ.get("CLAUDE_SESSION_ID", "")
         or os.environ.get("CODEX_SESSION_ID", "")
         or os.environ.get("RA_SESSION_ID", "")
@@ -548,6 +549,7 @@ def cmd_takeover(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     new_cid = (
         args.conv_id
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CODEX_THREAD_ID", "")
         or os.environ.get("CLAUDE_SESSION_ID", "")
         or os.environ.get("CODEX_SESSION_ID", "")
         or os.environ.get("RA_SESSION_ID", "")
