@@ -1,0 +1,102 @@
+---
+name: setup-ra-task-pipeline
+description: Interactive deployment runbook for installing, upgrading, or troubleshooting ProjectRA's ra-task-pipeline (and optional feishu-bridge) across Antigravity (AGY), Claude Code, Codex, and Trae.
+---
+
+# ProjectRA 交付流水线互动装机指南（给任意 AI Agent 阅读执行）
+
+当研发同事把本仓库路径发给你并要求“帮我安装/配置/升级 RA 任务交付流水线”时，严格按以下 **4 步**执行，**严禁手工硬改配置文件或打印任何个人 Token/Secret**：
+
+---
+
+## 第 1 步：只读环境探测（0 副作用）
+
+在仓库根目录运行：
+
+```powershell
+py -3 install.py probe --json
+```
+
+向同事简明汇报探测结果并确认 3 个选项：
+1. **目标 Agent**：从 `agents.detected` 确认要装到哪几个环境（`agy` / `claude` / `codex` / `trae`）。
+2. **Zero SVN 根目录**：确认 `project.root`（如 `C:\Zero`、`D:\Zero`）；若 `project.has_arv_docs == false`，提示同事先在 Zero 仓库执行 `svn update Plugins\GameFeatures\AgentRuntimeVerification\Docs`。
+3. **飞书模式（三选一，避免与同事已有 Bot 冲突）**：
+   - **`none`（纯本地无飞书）**：没装 `feishu-cli` 或不想接任何飞书通知，流水线全流程照常运行；
+   - **`notify`（读文档 + 单向飞书通知，推荐默认）**：安全复用同事已有 `feishu-cli`（支持旧单布局或自定义 profile 名），走 REST API **不抢已有飞书 Bot 的 WebSocket 长连接**；
+   - **`bridge`（仅 AGY：全量单向通知 + 飞书手机端双向遥控 `/ra` `/use` `/approve`）**：若 `feishu.has_active_ws_consumer == true`，**必须**提示同事用单独的飞书自建应用 profile（`--bridge-profile <name>`）以免双消费者抢消息，或改选 `notify`。
+
+---
+
+## 第 2 步：幂等安装 / 升级
+
+先预览再执行（或用户确认选项后直接执行）：
+
+```powershell
+# 示例 A：AGY 全量安装（含飞书单向通知，复用现有 feishu-cli active profile）
+py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode notify --owner-open-id "<ou_xxx>"
+
+# 示例 B：AGY + 飞书双向遥控（独立 Bot profile）
+py -3 install.py install --agent agy --project-root "<ZeroRoot>" --feishu-mode bridge --bridge-profile "<bot_profile>" --owner-open-id "<ou_xxx>"
+
+# 示例 C：Claude Code（自动装全球 Skills + PreToolUse 护栏 Hook + 可选独立守护进程）
+py -3 install.py install --agent claude --project-root "<ZeroRoot>" --feishu-mode notify --with-standalone-daemon
+
+# 示例 D：Codex / Trae（纯本地无飞书）
+py -3 install.py install --agent codex --project-root "<ZeroRoot>" --feishu-mode none
+```
+
+- **后续升级**：只需 `git pull` 后运行 `py -3 install.py update --agent <...>`，**绝不会覆盖已有 `config.json` 与个人凭据**。
+
+---
+
+## 第 3 步：补齐缺失凭据（安全引导，严禁回显密钥）
+
+根据 `probe` 结果，若以下项为缺失，引导同事自行写入（**切勿在对话中要求同事粘贴明文 Token；让同事直接在终端/编辑器写入文件**）：
+
+1. **Jira 凭据（可选；未配置时跳过 Jira 自动化，不影响本地排查与验证）**：
+   - 同事只需提供 **Jira 主页地址** 与 **Personal Access Token**（底层 REST API 路径或团队 SSO 代理会自动从本地工程工作区发现，或按主页推导直连 REST v2，无需让同事手动找 `api_base`/`proxy_url`）。
+   - 方式 A（推荐）：在 `install_gui.bat` 的「Jira 与 Jenkins 服务接入」卡片填写，或手动创建 `%USERPROFILE%\.jira\credentials.json`：
+     ```json
+     {
+       "url": "https://<your-jira-host>",
+       "token": "<你的 Jira Personal Access Token>"
+     }
+     ```
+     （若工作区中已有项目 Jira 客户端脚本，如 `Tools/Scripts/*jira*.py`，甚至仅填 `token` 也能自动发现主页与内网代理通道。）
+   - 方式 B：设置环境变量 `JIRA_URL`、`JIRA_AUTHORIZATION`。
+2. **Jenkins 凭据（可选；未配置时跳过 Jenkins 监护与查错）**：
+   - 同事只需提供 **Jenkins 主页地址**（可从工程工作区自动发现）、**用户名** 与 **API Token**。
+   - 方式 A（推荐）：在 `install_gui.bat` 填写，或手动创建 `%USERPROFILE%\.jenkins\credentials.json`：
+     ```json
+     {
+       "url": "http://<your-jenkins-host>:8080",
+       "user": "<你的 Jenkins 用户名>",
+       "token": "<你的 Jenkins API Token>"
+     }
+     ```
+   - 方式 B：设置环境变量 `JENKINS_URL`、`JENKINS_USER`、`JENKINS_API_TOKEN`。
+3. **飞书安装与配置（仅 `notify` / `bridge` 模式）**：
+   - 若本机尚未安装 `feishu-cli`（开源上游：[riba2534/feishu-cli](https://github.com/riba2534/feishu-cli)），引导同事二选一安装：
+     - **方式 A（推荐，GitHub Releases 预编译包）**：从 [Releases 页面](https://github.com/riba2534/feishu-cli/releases) 下载 `feishu-cli_*_windows-amd64.tar.gz`（或 `.zip`），解压 `feishu-cli.exe` 到 `%USERPROFILE%\.local\bin\` 并将该目录加入用户 `PATH`；
+     - **方式 B（已装 Go 环境）**：运行 `go install github.com/riba2534/feishu-cli@latest`（确保 `$env:GOPATH\bin` 在 `PATH` 中）。
+   - 首次初始化飞书应用/配置：
+     - 全新用户可运行 `feishu-cli config create-app --save` 扫码自动创建个人自建应用并保存配置，再运行 `feishu-cli auth login` 完成用户授权；
+     - **本机已有 `feishu-cli` / 已有飞书 Bot 的同事**：`notify` 模式可直接复用现有 profile（不抢长连接）；`bridge` 模式建议运行 `feishu-cli profile add agy-bot --app-id <id> --app-secret <secret>` 建独立 profile，避免与已有 Bot 冲突。
+   - 获取自己的 `owner_open_id`（`ou_...`）写入 `config.json`（可通过 `feishu-cli auth status -o json` 查看）；
+   - 若开启 `feishu-bridge`，需在飞书开放平台为**独占 Bot**开启「事件订阅 → 使用长连接接收事件」并订阅 `im.message.receive_v1`。
+
+---
+
+## 第 4 步：一键体检与激活提示
+
+运行健康体检：
+
+```powershell
+py -3 install.py doctor --project-root "<ZeroRoot>" --live
+```
+
+- **AGY 同事最后一步**：提醒同事在 Antigravity 界面启用插件并打开 Sidecar：
+  - `[RA Task Delivery Pipeline](customization://ra-task-pipeline)`
+  - `[Open Automations Dashboard](sidecar://dashboard)`（开启 `RA Task Coordinator`；如装了桥接则同时开启 `Feishu Bridge`）
+- **非 AGY 同事**：直接开新会话输入 `/ra-task-flow 处理 RA-xxxxx` 即可开始；多会话并行时首次 `register`/`acquire` 会自动懒拉起独立守护进程，日常可直接双击 `%USERPROFILE%\.ra-task-pipeline\monitor.bat`（或桌面 `RA Coordinator Monitor` 快捷方式）查看看门狗状态、租约、UE Editor 与冲突预警，或用同目录 `daemon_start.bat` / `daemon_stop.bat` / `daemon_status.bat` 管理守护进程。
+- **可视化独立入口**：安装/升级/体检双击仓库根目录 `install_gui.bat`；随时查看看门狗实时状态双击 `monitor_gui.bat`（或已安装目录下的 `monitor.bat`）；快速终端体检双击 `doctor.bat`。

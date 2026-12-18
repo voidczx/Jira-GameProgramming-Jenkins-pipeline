@@ -1,0 +1,1700 @@
+#!/usr/bin/env python3
+"""Unified installer, upgrader, environment prober, and health doctor for ra-agent-toolkit.
+
+Supports:
+  - Antigravity (AGY) first-class plugins:
+      ~/.gemini/config/plugins/ra-task-pipeline  (Coordinator Sidecar + PreToolUse Hook + 8 Skills)
+      ~/.gemini/config/plugins/feishu-bridge     (Optional AGY companion Feishu Bot remote bridge)
+  - Claude Code:
+      ~/.ra-task-pipeline/ + ~/.claude/skills/ + ~/.claude/settings.json PreToolUse Hook + optional standalone daemon
+  - Codex / Trae (or any skills-compatible agent):
+      ~/.ra-task-pipeline/ + ~/.codex/skills/ (or ~/.trae/skills/ or --skills-dir) + optional standalone daemon
+
+Design guarantees:
+  - Python 3 standard library only (zero third-party deps).
+  - Never prints or copies personal credentials/tokens.
+  - Idempotent upgrades: NEVER clobbers existing config.json values; merges only new default keys + explicit CLI overrides.
+  - Feishu 3-tier compatibility:
+      none   = Pure local mode (`feishu_notify_enabled: false`), no feishu-cli required
+      notify = Doc reading + one-way REST alerts (safely coexists with any existing Feishu Bot / custom profile / legacy layout)
+      bridge = Full AGY two-way Feishu Bot remote control (checks active WebSocket consumers to prevent dual-bot conflicts)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import urllib.parse
+
+REPO_ROOT = Path(__file__).resolve().parent
+SRC_PIPELINE = REPO_ROOT / "plugins" / "ra-task-pipeline"
+SRC_BRIDGE = REPO_ROOT / "plugins" / "feishu-bridge"
+ADAPTERS_DIR = REPO_ROOT / "adapters" / "claude_code"
+
+if str(SRC_PIPELINE / "scripts") not in sys.path:
+    sys.path.insert(0, str(SRC_PIPELINE / "scripts"))
+if str(ADAPTERS_DIR) not in sys.path:
+    sys.path.insert(0, str(ADAPTERS_DIR))
+
+from common import (  # noqa: E402
+    build_feishu_cli_cmd,
+    configure_utf8_stdio,
+    detect_latest_ue_build_config,
+    discover_agy_project_id,
+    discover_workspace_jenkins_url,
+    discover_workspace_jira_transport,
+    normalize_service_homepage,
+)
+from hook_snippet import install_claude_hook, uninstall_claude_hook  # noqa: E402
+
+ALL_PIPELINE_SKILLS = (
+    "ra-task-flow",
+    "jira-ra-ops",
+    "jenkins-ra-ops",
+    "feishu-content-reader",
+    "agent-bugfix-verification",
+    "agent-feature-verification",
+    "ra-coordinator-control",
+    "zero-svn-delivery",
+)
+
+SUPPORTED_AGENTS = ("agy", "claude", "codex", "trae")
+FEISHU_CLI_REPO_URL = "https://github.com/riba2534/feishu-cli"
+FEISHU_CLI_RELEASES_URL = "https://github.com/riba2534/feishu-cli/releases"
+
+# AGY-only skill references omitted when installing for non-AGY agents (Claude Code / Codex / Trae)
+NON_AGY_EXCLUDED_SKILL_RELPATHS = {
+    "references/manager-agent-runbook.md",
+}
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+DESKTOP_MONITOR_SHORTCUT_NAME = "RA Coordinator Monitor.lnk"
+
+
+def _console_python_exe() -> str:
+    """Return console python.exe even when invoked in-process under pythonw.exe on Windows."""
+    cur = Path(sys.executable)
+    if os.name == "nt" and cur.name.lower() == "pythonw.exe":
+        cand = cur.with_name("python.exe")
+        if cand.is_file():
+            return str(cand)
+    return str(cur)
+
+
+def _windowless_python_exe() -> str:
+    """Return sibling pythonw.exe on Windows when available, else console python."""
+    cur = Path(sys.executable)
+    if os.name == "nt":
+        if cur.name.lower() == "pythonw.exe":
+            return str(cur)
+        cand = cur.with_name("pythonw.exe")
+        if cand.is_file():
+            return str(cand)
+    return str(cur)
+
+
+def _resolve_desktop_dir(home: Path, *, explicit_home: bool = False) -> Path:
+    if not explicit_home and os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "Desktop")
+                expanded = Path(os.path.expandvars(str(val)))
+                if expanded.is_dir():
+                    return expanded
+        except Exception:
+            pass
+    return home / "Desktop"
+
+
+def _write_monitor_bat(dest_dir: Path, *, py_exe: str, pyw_exe: str, dry_run: bool) -> Path:
+    """Generate a self-contained windowless monitor.bat inside an installed plugin/core dir."""
+    monitor_bat = dest_dir / "monitor.bat"
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        content = (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "chcp 65001 >nul\r\n"
+            'set "SCRIPT=%~dp0scripts\\coord_dashboard.py"\r\n'
+            'set "PY_EXE=' + py_exe + '"\r\n'
+            'set "PYW_EXE=' + pyw_exe + '"\r\n'
+            'if not "%~1"=="" (\r\n'
+            '    if exist "%PY_EXE%" (\r\n'
+            '        "%PY_EXE%" "%SCRIPT%" %*\r\n'
+            "        exit /b %errorlevel%\r\n"
+            "    )\r\n"
+            '    py -3 "%SCRIPT%" %*\r\n'
+            "    exit /b %errorlevel%\r\n"
+            ")\r\n"
+            'if exist "%PYW_EXE%" (\r\n'
+            '    start "" "%PYW_EXE%" "%SCRIPT%"\r\n'
+            "    exit /b 0\r\n"
+            ")\r\n"
+            'where pyw >nul 2>nul\r\n'
+            "if %errorlevel%==0 (\r\n"
+            '    start "" pyw -3 "%SCRIPT%"\r\n'
+            "    exit /b 0\r\n"
+            ")\r\n"
+            'if exist "%PY_EXE%" (\r\n'
+            '    "%PY_EXE%" "%SCRIPT%"\r\n'
+            "    if errorlevel 1 pause\r\n"
+            "    exit /b %errorlevel%\r\n"
+            ")\r\n"
+            'py -3 "%SCRIPT%"\r\n'
+            "if errorlevel 1 pause\r\n"
+            "exit /b %errorlevel%\r\n"
+        )
+        monitor_bat.write_text(content, encoding="utf-8")
+    return monitor_bat
+
+
+def _write_daemon_bats(core_dst: Path, *, py_exe: str, dry_run: bool) -> List[str]:
+    """Generate one-click daemon_start.bat / daemon_stop.bat / daemon_status.bat for non-AGY users."""
+    specs = [
+        ("daemon_start.bat", "daemon start --mode standalone"),
+        ("daemon_stop.bat", "daemon stop"),
+        ("daemon_status.bat", "daemon status"),
+    ]
+    created: List[str] = []
+    for fname, subcmd in specs:
+        p = core_dst / fname
+        created.append(str(p))
+        if not dry_run:
+            core_dst.mkdir(parents=True, exist_ok=True)
+            content = (
+                "@echo off\r\n"
+                "setlocal\r\n"
+                "chcp 65001 >nul\r\n"
+                'set "SCRIPT=%~dp0scripts\\ra_coord.py"\r\n'
+                'set "PY_EXE=' + py_exe + '"\r\n'
+                'if exist "%PY_EXE%" (\r\n'
+                f'    "%PY_EXE%" "%SCRIPT%" {subcmd} %*\r\n'
+                ") else (\r\n"
+                f'    py -3 "%SCRIPT%" {subcmd} %*\r\n'
+                ")\r\n"
+                "set RC=%errorlevel%\r\n"
+                'if "%~1"=="" (\r\n'
+                "    echo.\r\n"
+                "    pause\r\n"
+                ")\r\n"
+                "exit /b %RC%\r\n"
+            )
+            p.write_text(content, encoding="utf-8")
+    return created
+
+
+def _create_windows_shortcut(
+    lnk_path: Path,
+    target_bat: Path,
+    *,
+    working_dir: Path,
+    description: str,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    if os.name != "nt":
+        return {"created": False, "path": str(lnk_path), "reason": "non-windows"}
+    if dry_run:
+        return {"created": False, "dry_run": True, "path": str(lnk_path), "target": str(target_bat)}
+    lnk_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["RA_LNK_PATH"] = str(lnk_path)
+    env["RA_LNK_TARGET"] = str(target_bat)
+    env["RA_LNK_WORKDIR"] = str(working_dir)
+    env["RA_LNK_DESC"] = description
+    ps_script = (
+        "$ws = New-Object -ComObject WScript.Shell; "
+        "$sc = $ws.CreateShortcut($env:RA_LNK_PATH); "
+        "$sc.TargetPath = $env:RA_LNK_TARGET; "
+        "$sc.WorkingDirectory = $env:RA_LNK_WORKDIR; "
+        "$sc.Description = $env:RA_LNK_DESC; "
+        "$sc.WindowStyle = 7; "
+        "$sc.IconLocation = \"$env:SystemRoot\\System32\\shell32.dll,12\"; "
+        "$sc.Save()"
+    )
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        env=env,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    return {
+        "created": r.returncode == 0 and lnk_path.is_file(),
+        "path": str(lnk_path),
+        "target": str(target_bat),
+        "error": (r.stderr or "").strip()[:300] if r.returncode != 0 else "",
+    }
+
+
+def _resolve_home(args: argparse.Namespace) -> Path:
+    raw = str(getattr(args, "home", "") or "").strip()
+    return Path(raw).resolve() if raw else Path.home()
+
+
+def _detect_project_root(explicit: str = "") -> Tuple[str, bool]:
+    candidates: List[Path] = []
+    if explicit.strip():
+        candidates.append(Path(explicit.strip()))
+    env_root = os.environ.get("RA_PROJECT_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root))
+    cwd = Path.cwd()
+    for p in [cwd, *cwd.parents[:4]]:
+        candidates.append(p)
+    for drive in ("C", "D", "E", "F"):
+        candidates.append(Path(f"{drive}:\\Zero"))
+        candidates.append(Path(f"{drive}:\\ProjectRA\\Zero"))
+
+    seen = set()
+    for cand in candidates:
+        key = os.path.normcase(str(cand))
+        if key in seen:
+            continue
+        seen.add(key)
+        if (cand / "Zero.uproject").is_file():
+            return str(cand.resolve()), True
+    if explicit.strip():
+        return str(Path(explicit.strip())), False
+    return r"C:\Zero", False
+
+
+def _probe_feishu_cli(home: Path) -> Dict[str, Any]:
+    exe = shutil.which("feishu-cli") or ""
+    feishu_dir = home / ".feishu-cli"
+    profiles_dir = feishu_dir / "profiles"
+    legacy_cfg = feishu_dir / "config.yaml"
+    legacy_layout = legacy_cfg.is_file() and not profiles_dir.is_dir()
+
+    profiles: List[Dict[str, Any]] = []
+    active_profile = ""
+    if exe:
+        try:
+            r = subprocess.run(
+                [exe, "profile", "list", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                parsed = json.loads(r.stdout)
+                items = parsed if isinstance(parsed, list) else (parsed.get("profiles") or [])
+                for it in items:
+                    if isinstance(it, dict):
+                        name = str(it.get("name") or "").strip()
+                        is_act = bool(it.get("active") or it.get("current"))
+                        if name:
+                            profiles.append(
+                                {
+                                    "name": name,
+                                    "active": is_act,
+                                    "has_token": bool(it.get("has_token") or it.get("authenticated")),
+                                    "dir": str(profiles_dir / name),
+                                }
+                            )
+                            if is_act:
+                                active_profile = name
+        except Exception:
+            pass
+
+    if not profiles and profiles_dir.is_dir():
+        active_ptr = feishu_dir / "active-profile"
+        if active_ptr.is_file():
+            try:
+                active_profile = active_ptr.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+        for child in sorted(profiles_dir.iterdir()):
+            if child.is_dir():
+                profiles.append(
+                    {
+                        "name": child.name,
+                        "active": child.name == active_profile,
+                        "has_token": (child / "token.json").is_file(),
+                        "dir": str(child),
+                    }
+                )
+
+    # Check active WebSocket event consumers to warn about dual-bot conflicts
+    ws_consumers: List[Dict[str, Any]] = []
+    events_root = feishu_dir / "events"
+    if events_root.is_dir():
+        for bus_file in events_root.glob("*/bus.json"):
+            try:
+                bus = json.loads(bus_file.read_text(encoding="utf-8-sig"))
+                consumers = bus if isinstance(bus, list) else (bus.get("consumers") or [])
+                for c in consumers:
+                    if isinstance(c, dict):
+                        ws_consumers.append(
+                            {
+                                "app_id_dir": bus_file.parent.name,
+                                "pid": c.get("pid"),
+                                "event_key": c.get("event_key") or c.get("eventKey") or "",
+                            }
+                        )
+            except Exception:
+                continue
+
+    if not exe:
+        recommended_mode = "none"
+    elif ws_consumers:
+        recommended_mode = "notify"
+    else:
+        recommended_mode = "notify"
+
+    return {
+        "installed": bool(exe),
+        "executable": exe,
+        "config_dir": str(feishu_dir),
+        "profiles_dir": str(profiles_dir),
+        "profiles_dir_exists": profiles_dir.is_dir(),
+        "legacy_layout": legacy_layout,
+        "active_profile": active_profile,
+        "profiles": profiles,
+        "active_ws_consumers": ws_consumers,
+        "has_active_ws_consumer": bool(ws_consumers),
+        "recommended_feishu_mode": recommended_mode,
+    }
+
+
+def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home: bool = False) -> Dict[str, Any]:
+    proj_root_str, proj_found = _detect_project_root(project_root_arg)
+    proj_root = Path(proj_root_str)
+
+    gemini_cfg = home / ".gemini" / "config"
+    agy_detected = gemini_cfg.is_dir() or bool(shutil.which("agy"))
+    agy_zero_pid = discover_agy_project_id(proj_root, config_dir=gemini_cfg) if agy_detected else ""
+
+    claude_dir = home / ".claude"
+    claude_detected = claude_dir.is_dir() or bool(shutil.which("claude"))
+    codex_detected = (home / ".codex").is_dir() or bool(shutil.which("codex"))
+    trae_detected = (home / ".trae").is_dir()
+
+    detected_agents: List[str] = []
+    if agy_detected:
+        detected_agents.append("agy")
+    if claude_detected:
+        detected_agents.append("claude")
+    if codex_detected:
+        detected_agents.append("codex")
+    if trae_detected:
+        detected_agents.append("trae")
+
+    agy_pipeline_dir = gemini_cfg / "plugins" / "ra-task-pipeline"
+    agy_bridge_dir = gemini_cfg / "plugins" / "feishu-bridge"
+    standalone_core_dir = home / ".ra-task-pipeline"
+
+    claude_settings_path = claude_dir / "settings.json"
+    claude_hook_installed = False
+    if claude_settings_path.is_file():
+        claude_hook_installed = "coord_hook.py" in claude_settings_path.read_text(encoding="utf-8-sig", errors="ignore")
+
+    agy_pipe_cfg = _read_json_safe(agy_pipeline_dir / "config.json")
+    agy_bridge_cfg = _read_json_safe(agy_bridge_dir / "sidecars" / "bridge" / "config.json")
+    sa_cfg = _read_json_safe(standalone_core_dir / "config.json")
+
+    def _safe_cfg_summary(cfg: Dict[str, Any], bcfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if not cfg:
+            return {}
+        bc = bcfg or {}
+        return {
+            "project_root": str(cfg.get("project_root") or ""),
+            "ue_build_config": str(cfg.get("ue_build_config") or ""),
+            "engine_root": str(cfg.get("engine_root") or ""),
+            "archive_doc_dir": str(cfg.get("archive_doc_dir") or ""),
+            "feishu_notify_enabled": bool(cfg.get("feishu_notify_enabled", True)),
+            "feishu_profile": str(cfg.get("feishu_profile") or ""),
+            "owner_open_id_set": bool(str(cfg.get("owner_open_id") or "").strip() or str(bc.get("owner_open_id") or "").strip()),
+            "require_pie_visual_evidence": bool(cfg.get("require_pie_visual_evidence", True)),
+            "jira_non_technical_comment_policy": bool(cfg.get("jira_non_technical_comment_policy", True)),
+            "bridge_profile": str(bc.get("feishu_profile") or ""),
+            "owner_name": str(bc.get("owner_name") or ""),
+        }
+
+    jira_cred_file = home / ".jira" / "credentials.json"
+    jenkins_cred_file = home / ".jenkins" / "credentials.json"
+
+    feishu_info = _probe_feishu_cli(home)
+    if feishu_info["installed"] and agy_detected and not feishu_info["has_active_ws_consumer"]:
+        feishu_info["recommended_feishu_mode"] = "notify"
+
+    desktop_lnk = _resolve_desktop_dir(home, explicit_home=explicit_home) / DESKTOP_MONITOR_SHORTCUT_NAME
+
+    agy_eff_proj = str(agy_pipe_cfg.get("project_root") or proj_root_str)
+    agy_pipeline_diff = _compute_sync_diff(
+        SRC_PIPELINE,
+        agy_pipeline_dir,
+        exclude_rel={"config.json", "sidecars/coordinator/sidecar.json"},
+        adapt_md_core_root=agy_pipeline_dir,
+        adapt_md_project_root=agy_eff_proj,
+        agent_name="agy",
+    )
+    agy_bridge_diff = _compute_sync_diff(
+        SRC_BRIDGE,
+        agy_bridge_dir,
+        exclude_rel={"sidecars/bridge/config.json", "sidecars/bridge/sidecar.json"},
+        adapt_md_core_root=agy_bridge_dir,
+        adapt_md_project_root=agy_eff_proj,
+        agent_name="agy",
+    )
+
+    sa_eff_proj = str(sa_cfg.get("project_root") or proj_root_str)
+    sa_core_diff = _compute_sync_diff(
+        SRC_PIPELINE,
+        standalone_core_dir,
+        exclude_rel={
+            "config.json",
+            "hooks.json",
+            "plugin.json",
+            "sidecars/coordinator/sidecar.json",
+            "skills/ra-task-flow/references/manager-agent-runbook.md",
+        },
+        adapt_md_core_root=standalone_core_dir,
+        adapt_md_project_root=sa_eff_proj,
+        agent_name="claude",
+    )
+
+    def _non_agy_agent_diff(agent_name: str, skills_root: Path) -> Dict[str, Any]:
+        installed = standalone_core_dir.is_dir() and (skills_root / "ra-task-flow").is_dir()
+        if not installed:
+            return {"installed": False, "up_to_date": False, "changed_count": 0, "added": [], "modified": [], "changed_files": []}
+        added: List[str] = [f"core/{x}" for x in sa_core_diff["added"]]
+        modified: List[str] = [f"core/{x}" for x in sa_core_diff["modified"]]
+        for sname in ALL_PIPELINE_SKILLS:
+            src_s = SRC_PIPELINE / "skills" / sname
+            if not src_s.is_dir():
+                continue
+            sd = _compute_sync_diff(
+                src_s,
+                skills_root / sname,
+                exclude_rel=NON_AGY_EXCLUDED_SKILL_RELPATHS,
+                adapt_md_core_root=standalone_core_dir,
+                adapt_md_project_root=sa_eff_proj,
+                agent_name=agent_name,
+            )
+            added.extend(f"skills/{sname}/{x}" for x in sd["added"])
+            modified.extend(f"skills/{sname}/{x}" for x in sd["modified"])
+        changed = sorted(set(added + modified))
+        return {
+            "installed": True,
+            "up_to_date": len(changed) == 0,
+            "changed_count": len(changed),
+            "added": sorted(set(added))[:30],
+            "modified": sorted(set(modified))[:30],
+            "changed_files": changed[:30],
+        }
+
+    claude_diff = _non_agy_agent_diff("claude", claude_dir / "skills")
+    codex_diff = _non_agy_agent_diff("codex", home / ".codex" / "skills")
+    trae_diff = _non_agy_agent_diff("trae", home / ".trae" / "skills")
+
+    ws_jira = discover_workspace_jira_transport(proj_root)
+    ws_jenkins = discover_workspace_jenkins_url(proj_root)
+
+    jira_cred_data = _read_json_safe(jira_cred_file)
+    jira_has_token = bool(str(jira_cred_data.get("token") or "").strip() or os.environ.get("JIRA_AUTHORIZATION", "").strip())
+    jira_api_base = str(jira_cred_data.get("api_base") or "").strip() or os.environ.get("JIRA_API_BASE", "").strip()
+    jira_browse_url = str(jira_cred_data.get("browse_url") or "").strip() or os.environ.get("JIRA_BROWSE_URL", "").strip()
+    jira_proxy_url = str(jira_cred_data.get("proxy_url") or "").strip() or os.environ.get("JIRA_PROXY_URL", "").strip()
+    jira_url = normalize_service_homepage(
+        str(jira_cred_data.get("url") or jira_cred_data.get("homepage") or "").strip()
+        or os.environ.get("JIRA_URL", "").strip()
+        or os.environ.get("JIRA_HOMEPAGE", "").strip()
+        or jira_browse_url
+        or jira_api_base
+    )
+    jira_effective_url = jira_url or str(ws_jira.get("homepage") or "")
+    jira_ready = jira_has_token and bool(jira_api_base or jira_url or ws_jira.get("api_base"))
+
+    jenkins_cred_data = _read_json_safe(jenkins_cred_file)
+    jenkins_url = normalize_service_homepage(
+        str(jenkins_cred_data.get("url") or "").strip() or os.environ.get("JENKINS_URL", "").strip()
+    )
+    jenkins_effective_url = jenkins_url or str(ws_jenkins.get("url") or "")
+    jenkins_user = str(jenkins_cred_data.get("user") or "").strip() or os.environ.get("JENKINS_USER", "").strip()
+    jenkins_has_token = bool(str(jenkins_cred_data.get("token") or "").strip() or os.environ.get("JENKINS_API_TOKEN", "").strip())
+    jenkins_ready = bool(jenkins_effective_url and jenkins_user and jenkins_has_token)
+
+    return {
+        "ok": True,
+        "python": {
+            "executable": _console_python_exe(),
+            "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "supported": sys.version_info >= (3, 10),
+        },
+        "tools": {
+            "svn": shutil.which("svn") or "",
+            "git": shutil.which("git") or "",
+        },
+        "project": {
+            "root": proj_root_str,
+            "found": proj_found,
+            "has_arv_docs": (proj_root / "Plugins" / "GameFeatures" / "AgentRuntimeVerification" / "Docs" / "activation-and-readiness.md").is_file(),
+            "has_editor_probe_script": (proj_root / "Tools" / "Scripts" / "Get-ProjectRAEditorEnvironment.ps1").is_file(),
+            "has_ue_mcp_launcher": (proj_root / ".agents" / "mcp" / "ue-mcp.ps1").is_file(),
+            "detected_ue_build_config": detect_latest_ue_build_config(proj_root),
+        },
+        "agents": {
+            "detected": detected_agents,
+            "agy": {
+                "detected": agy_detected,
+                "installed": agy_pipeline_dir.is_dir(),
+                "zero_project_id": agy_zero_pid,
+                "pipeline_installed": agy_pipeline_dir.is_dir(),
+                "pipeline_has_config": (agy_pipeline_dir / "config.json").is_file(),
+                "pipeline_diff": agy_pipeline_diff,
+                "bridge_installed": agy_bridge_dir.is_dir(),
+                "bridge_has_config": (agy_bridge_dir / "sidecars" / "bridge" / "config.json").is_file(),
+                "bridge_diff": agy_bridge_diff,
+                "diff": agy_pipeline_diff,
+            },
+            "claude": {
+                "detected": claude_detected,
+                "installed": claude_diff["installed"],
+                "settings_exists": claude_settings_path.is_file(),
+                "hook_installed": claude_hook_installed,
+                "standalone_core_installed": standalone_core_dir.is_dir(),
+                "diff": claude_diff,
+            },
+            "codex": {
+                "detected": codex_detected,
+                "installed": codex_diff["installed"],
+                "standalone_core_installed": standalone_core_dir.is_dir(),
+                "diff": codex_diff,
+            },
+            "trae": {
+                "detected": trae_detected,
+                "installed": trae_diff["installed"],
+                "standalone_core_installed": standalone_core_dir.is_dir(),
+                "diff": trae_diff,
+            },
+        },
+        "existing_config": {
+            "agy": _safe_cfg_summary(agy_pipe_cfg, agy_bridge_cfg),
+            "standalone": _safe_cfg_summary(sa_cfg),
+        },
+        "desktop_shortcut_exists": desktop_lnk.is_file(),
+        "credentials": {
+            "jira_file_exists": jira_cred_file.is_file(),
+            "jira_env_set": bool(os.environ.get("JIRA_AUTHORIZATION", "").strip()),
+            "jira_has_token": jira_has_token,
+            "jira_url": jira_url,
+            "jira_effective_url": jira_effective_url,
+            "jira_api_base": jira_api_base,
+            "jira_browse_url": jira_browse_url,
+            "jira_proxy_url": jira_proxy_url,
+            "jira_discovered": {
+                "homepage": str(ws_jira.get("homepage") or ""),
+                "source": str(ws_jira.get("source") or ""),
+                "has_proxy": bool(ws_jira.get("proxy_url")),
+            },
+            "jira_ready": jira_ready,
+            "jenkins_file_exists": jenkins_cred_file.is_file(),
+            "jenkins_env_set": bool(
+                os.environ.get("JENKINS_URL", "").strip()
+                and os.environ.get("JENKINS_USER", "").strip()
+                and os.environ.get("JENKINS_API_TOKEN", "").strip()
+            ),
+            "jenkins_url": jenkins_url,
+            "jenkins_effective_url": jenkins_effective_url,
+            "jenkins_discovered": {
+                "url": str(ws_jenkins.get("url") or ""),
+                "source": str(ws_jenkins.get("source") or ""),
+            },
+            "jenkins_user": jenkins_user,
+            "jenkins_has_token": jenkins_has_token,
+            "jenkins_ready": jenkins_ready,
+        },
+        "feishu": feishu_info,
+    }
+
+
+def _read_json_safe(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _merge_config_preserve(
+    template_path: Path,
+    target_path: Path,
+    overrides: Dict[str, Any],
+    *,
+    dry_run: bool = False,
+) -> Tuple[Dict[str, Any], str]:
+    """Merge template defaults + existing user config (existing wins!) + explicit non-None overrides."""
+    defaults = _read_json_safe(template_path)
+    existed = target_path.is_file()
+    existing = _read_json_safe(target_path) if existed else {}
+
+    def _deep_merge_defaults(base: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(base)
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(out.get(k), dict):
+                out[k] = _deep_merge_defaults(out[k], v)
+            else:
+                out[k] = v
+        return out
+
+    merged = _deep_merge_defaults(defaults, existing)
+    for k, v in overrides.items():
+        if v is None:
+            continue
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            for sk, sv in v.items():
+                if sv is not None:
+                    merged[k][sk] = sv
+        else:
+            merged[k] = v
+
+    if not dry_run:
+        _write_json_atomic(target_path, merged)
+    return merged, ("updated" if existed else "created")
+
+
+def _render_template(tmpl_path: Path, target_path: Path, variables: Dict[str, str], *, dry_run: bool = False) -> None:
+    text = tmpl_path.read_text(encoding="utf-8")
+    for k, v in variables.items():
+        # JSON-escape backslashes when rendering inside JSON template
+        escaped = json.dumps(v, ensure_ascii=False)[1:-1] if target_path.suffix == ".json" else v
+        text = text.replace("{{" + k + "}}", escaped)
+    if not dry_run:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _adapt_markdown_paths(
+    text: str,
+    *,
+    core_root: Path,
+    project_root: str,
+    agent_name: str = "agy",
+    rel_posix: str = "",
+) -> str:
+    default_agy_root = r"$env:USERPROFILE\.gemini\config\plugins\ra-task-pipeline"
+    if ".gemini" not in core_root.parts:
+        # Point non-AGY skill docs directly to the installed standalone core directory
+        core_str = str(core_root).replace(str(Path.home()), "$env:USERPROFILE")
+        text = text.replace(default_agy_root, core_str)
+
+    norm_proj = project_root.rstrip("\\/")
+    if norm_proj and os.path.normcase(norm_proj) != os.path.normcase(r"C:\Zero"):
+        proj_fwd = norm_proj.replace("\\", "/")
+        text = text.replace("file:///C:/Zero/", f"file:///{proj_fwd}/")
+        text = text.replace(r"C:\Zero", norm_proj)
+
+    # Strip / adapt AGY-only Sidecar, Fallback Manager Agent, schedule & archive-session guidance for non-AGY agents
+    if agent_name != "agy":
+        rel_low = rel_posix.replace("\\", "/").lower()
+        if rel_low.endswith("ra-task-flow/skill.md") or rel_low == "skill.md" and "manager-agent-runbook.md" in text:
+            # Remove the AGY-only Manager Agent row from the routing table
+            lines = [
+                ln for ln in text.splitlines()
+                if "manager-agent-runbook.md" not in ln
+            ]
+            text = "\n".join(lines) + "\n"
+            standalone_banner = (
+                "\n> **Standalone / 非 AGY 运行说明（由 `install.py` 按当前 Agent 自动适配）**：\n"
+                "> - 协调器运行于 `standalone` 轻量后台模式（首次 `ra_coord.py register/acquire` 自动懒拉起，也可用 `py -3 $COORD daemon start|status|stop` 手动管理），提供 Editor 巡检、过期租约回收与冲突告警；\n"
+                "> - 本环境不包含 AGY 专属的 **保底 Manager Agent**、**AGY `schedule` 定时器工具**与 **AGY `archive-session` 会话归档 RPC**——排队或冲突通过 `ra_coord.py board` 查看，收尾清理后直接汇报总结即可。\n"
+            )
+            marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
+            if marker in text:
+                text = text.replace(marker, marker + "\n" + standalone_banner, 1)
+        elif rel_low.endswith("ra-coordinator-control/skill.md") or "sidecar://dashboard" in text:
+            text = re.sub(
+                r"py -3 \$COORD archive-session.*\n",
+                "",
+                text,
+            )
+            text = re.sub(
+                r"py -3 \$DAEMON --retire-manager.*\n",
+                "py -3 $COORD daemon status         # 查看独立后台守护进程状态（start / stop / status）\n",
+                text,
+            )
+            text = re.sub(
+                r"- Never hand-edit [^\n]*sidecar://dashboard[^\n]*",
+                "- Standalone 模式通过 `py -3 $COORD daemon start|stop|status` 启停后台守护进程（首次 `register`/`acquire` 会自动懒拉起）。",
+                text,
+            )
+    return text
+
+
+def _compute_sync_diff(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_rel: set[str],
+    adapt_md_core_root: Optional[Path] = None,
+    adapt_md_project_root: str = "",
+    agent_name: str = "agy",
+) -> Dict[str, Any]:
+    """Compare repo source files against installed destination using identical exclusion/adaptation rules."""
+    if not dst.is_dir():
+        return {"installed": False, "up_to_date": False, "changed_count": 0, "added": [], "modified": [], "changed_files": []}
+    added: List[str] = []
+    modified: List[str] = []
+    for p in sorted(src.rglob("*")):
+        rel = p.relative_to(src).as_posix()
+        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".log"):
+            continue
+        if rel in exclude_rel or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
+            continue
+        if not p.is_file():
+            continue
+        target = dst / p.relative_to(src)
+        if not target.is_file():
+            added.append(rel)
+            continue
+        try:
+            if p.suffix.lower() == ".md" and adapt_md_core_root is not None:
+                expected = _adapt_markdown_paths(
+                    p.read_text(encoding="utf-8"),
+                    core_root=adapt_md_core_root,
+                    project_root=adapt_md_project_root,
+                    agent_name=agent_name,
+                    rel_posix=rel,
+                ).replace("\r\n", "\n")
+                actual = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+                if expected != actual:
+                    modified.append(rel)
+            else:
+                src_b = p.read_bytes()
+                dst_b = target.read_bytes()
+                if src_b != dst_b and src_b.replace(b"\r\n", b"\n") != dst_b.replace(b"\r\n", b"\n"):
+                    modified.append(rel)
+        except OSError:
+            modified.append(rel)
+    changed = sorted(added + modified)
+    return {
+        "installed": True,
+        "up_to_date": len(changed) == 0,
+        "changed_count": len(changed),
+        "added": added[:30],
+        "modified": modified[:30],
+        "changed_files": changed[:30],
+    }
+
+
+def _sync_tree(
+    src: Path,
+    dst: Path,
+    *,
+    exclude_rel: set[str],
+    dry_run: bool = False,
+    adapt_md_core_root: Optional[Path] = None,
+    adapt_md_project_root: str = "",
+    agent_name: str = "agy",
+) -> int:
+    count = 0
+    for p in sorted(src.rglob("*")):
+        rel = p.relative_to(src).as_posix()
+        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".log"):
+            continue
+        if rel in exclude_rel or p.name.endswith(".tmpl") or (p.name.startswith("test_") and p.suffix == ".py"):
+            continue
+        target = dst / p.relative_to(src)
+        if p.is_dir():
+            if not dry_run:
+                target.mkdir(parents=True, exist_ok=True)
+        elif p.is_file():
+            count += 1
+            if not dry_run:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if p.suffix.lower() == ".md" and adapt_md_core_root is not None:
+                    raw = p.read_text(encoding="utf-8")
+                    adapted = _adapt_markdown_paths(
+                        raw,
+                        core_root=adapt_md_core_root,
+                        project_root=adapt_md_project_root,
+                        agent_name=agent_name,
+                        rel_posix=rel,
+                    )
+                    target.write_text(adapted, encoding="utf-8", newline="\n")
+                else:
+                    shutil.copy2(p, target)
+    return count
+
+
+def _resolve_target_agents(agent_arg: str, probe: Dict[str, Any]) -> List[str]:
+    raw = (agent_arg or "auto").strip().lower()
+    if raw == "auto":
+        detected = list(probe["agents"]["detected"])
+        return detected or ["agy"]
+    parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    out: List[str] = []
+    for p in parts:
+        if p == "all":
+            return list(SUPPORTED_AGENTS)
+        if p not in SUPPORTED_AGENTS:
+            raise ValueError(f"Unsupported agent {p!r}; expected one of: auto, {', '.join(SUPPORTED_AGENTS)}")
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    home = _resolve_home(args)
+    info = _probe_environment(home, getattr(args, "project_root", ""), explicit_home=bool(args.home))
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    print("=== RA Agent Toolkit Environment Probe ===")
+    print(f"Python       : {info['python']['version']} ({info['python']['executable']})")
+    print(f"Project Root : {info['project']['root']} ({'FOUND Zero.uproject' if info['project']['found'] else 'NOT FOUND'})")
+    print(f"  ARV Docs   : {'OK' if info['project']['has_arv_docs'] else 'MISSING (run svn update on Plugins/GameFeatures/AgentRuntimeVerification)'}")
+    print(f"  EditorProbe: {'OK' if info['project']['has_editor_probe_script'] else 'MISSING'}")
+    print(f"  UE-MCP     : {'OK' if info['project']['has_ue_mcp_launcher'] else 'MISSING'}")
+    print(f"  UE BuildCfg: {info['project']['detected_ue_build_config'] or '(not detected in Binaries/Win64)'}")
+    print(f"Agents Found : {', '.join(info['agents']['detected']) or '(none detected)'}")
+    if info["agents"]["agy"]["detected"]:
+        print(f"  AGY Zero ID: {info['agents']['agy']['zero_project_id'] or '(not discovered yet)'}")
+    print(f"Jira Creds   : {'READY' if info['credentials']['jira_ready'] else 'MISSING (~/.jira/credentials.json or JIRA_AUTHORIZATION)'}")
+    print(f"Jenkins Creds: {'READY' if info['credentials']['jenkins_ready'] else 'MISSING (~/.jenkins/credentials.json or JENKINS_*)'}")
+    fi = info["feishu"]
+    if fi["installed"]:
+        profs = ", ".join(f"{p['name']}{'*' if p['active'] else ''}" for p in fi["profiles"]) or ("legacy-layout" if fi["legacy_layout"] else "none")
+        print(f"feishu-cli   : OK ({fi['executable']}) | profiles=[{profs}] | active_ws_consumers={len(fi['active_ws_consumers'])}")
+    else:
+        print(f"feishu-cli   : NOT INSTALLED (use --feishu-mode none, or install from {FEISHU_CLI_REPO_URL})")
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    home = _resolve_home(args)
+    dry_run = bool(args.dry_run)
+    probe = _probe_environment(home, args.project_root or "")
+    target_agents = _resolve_target_agents(args.agent, probe)
+
+    proj_root = args.project_root.strip() if args.project_root else probe["project"]["root"]
+    feishu_mode = (args.feishu_mode or "").strip().lower()
+    if args.with_bridge:
+        feishu_mode = "bridge"
+    if not feishu_mode:
+        feishu_mode = "notify" if probe["feishu"]["installed"] else "none"
+    if feishu_mode not in ("none", "notify", "bridge"):
+        raise ValueError(f"Unsupported --feishu-mode: {feishu_mode}")
+
+    warnings: List[str] = []
+    if feishu_mode == "bridge" and "agy" not in target_agents:
+        warnings.append("feishu-bridge only supports Antigravity (AGY); downgrading feishu-mode to 'notify' for non-AGY target.")
+        feishu_mode = "notify"
+
+    # Guard against dual WebSocket Bot conflict when installing feishu-bridge
+    if feishu_mode == "bridge" and probe["feishu"]["has_active_ws_consumer"] and not args.bridge_profile and not args.force_bridge:
+        if not probe["agents"]["agy"]["bridge_installed"]:
+            warnings.append(
+                "Detected an active feishu-cli WebSocket consumer on this machine! "
+                "To prevent dual-Bot message stealing, pass `--bridge-profile <dedicated_bot_profile>` "
+                "(or `--force-bridge` if the active consumer belongs to your own feishu-bridge). "
+                "Continuing with ra-task-pipeline only (feishu-mode=notify); feishu-bridge skipped."
+            )
+            feishu_mode = "notify"
+
+    feishu_notify_enabled = feishu_mode in ("notify", "bridge")
+    actions: List[Dict[str, Any]] = []
+
+    # Infer default UE build config from latest Binaries/Win64 outputs
+    detected_build_cfg = detect_latest_ue_build_config(Path(proj_root))
+    py_exe = _console_python_exe()
+    pyw_exe = _windowless_python_exe()
+    primary_monitor_bat: Optional[Path] = None
+
+    # 1. Antigravity (AGY) install
+    if "agy" in target_agents:
+        agy_plugins = home / ".gemini" / "config" / "plugins"
+        agy_pipe_dst = agy_plugins / "ra-task-pipeline"
+        copied = _sync_tree(
+            SRC_PIPELINE,
+            agy_pipe_dst,
+            exclude_rel={"config.json", "sidecars/coordinator/sidecar.json"},
+            dry_run=dry_run,
+            adapt_md_core_root=agy_pipe_dst,
+            adapt_md_project_root=proj_root,
+            agent_name="agy",
+        )
+        agy_has_cfg = (agy_pipe_dst / "config.json").is_file()
+        pipe_overrides: Dict[str, Any] = {
+            "project_root": proj_root if args.project_root or not agy_has_cfg else None,
+            "engine_root": args.engine_root if args.engine_root is not None else None,
+            "ue_build_config": (
+                args.ue_build_config
+                if args.ue_build_config is not None
+                else (detected_build_cfg if (detected_build_cfg and not agy_has_cfg) else None)
+            ),
+            "archive_doc_dir": args.archive_doc_dir if args.archive_doc_dir is not None else None,
+            "require_pie_visual_evidence": args.pie_evidence_gate,
+            "jira_non_technical_comment_policy": args.jira_non_tech_policy,
+            "coordinator_mode": "agy",
+            "feishu_notify_enabled": feishu_notify_enabled if (args.feishu_mode or not agy_has_cfg) else None,
+            "feishu_profile": args.feishu_profile if args.feishu_profile is not None else None,
+            "owner_open_id": args.owner_open_id if args.owner_open_id else None,
+            "zero_project_id": (
+                probe["agents"]["agy"]["zero_project_id"]
+                if (probe["agents"]["agy"]["zero_project_id"] and not _read_json_safe(agy_pipe_dst / "config.json").get("zero_project_id"))
+                else None
+            ),
+        }
+        pipe_cfg, cfg_state = _merge_config_preserve(
+            SRC_PIPELINE / "config.example.json",
+            agy_pipe_dst / "config.json",
+            pipe_overrides,
+            dry_run=dry_run,
+        )
+        _render_template(
+            SRC_PIPELINE / "sidecars" / "coordinator" / "sidecar.json.tmpl",
+            agy_pipe_dst / "sidecars" / "coordinator" / "sidecar.json",
+            {
+                "PYTHON_EXE": py_exe,
+                "COORDINATOR_MAIN_PY": str((agy_pipe_dst / "sidecars" / "coordinator" / "main.py").resolve()),
+            },
+            dry_run=dry_run,
+        )
+        agy_monitor_bat = _write_monitor_bat(agy_pipe_dst, py_exe=py_exe, pyw_exe=pyw_exe, dry_run=dry_run)
+        if primary_monitor_bat is None:
+            primary_monitor_bat = agy_monitor_bat
+        actions.append(
+            {
+                "target": "agy:ra-task-pipeline",
+                "dest": str(agy_pipe_dst),
+                "files_synced": copied,
+                "config_action": cfg_state,
+                "sidecar_rendered": True,
+                "monitor_shortcut": str(agy_monitor_bat),
+            }
+        )
+
+        # Optional AGY companion: feishu-bridge
+        if feishu_mode == "bridge":
+            agy_bridge_dst = agy_plugins / "feishu-bridge"
+            bcopied = _sync_tree(
+                SRC_BRIDGE,
+                agy_bridge_dst,
+                exclude_rel={"sidecars/bridge/config.json", "sidecars/bridge/sidecar.json"},
+                dry_run=dry_run,
+                adapt_md_core_root=agy_bridge_dst,
+                adapt_md_project_root=proj_root,
+            )
+            eff_bridge_profile = (
+                args.bridge_profile
+                if args.bridge_profile is not None
+                else (args.feishu_profile if args.feishu_profile is not None else None)
+            )
+            zpid = str(pipe_cfg.get("zero_project_id") or probe["agents"]["agy"]["zero_project_id"] or "")
+            bridge_cfg_path = agy_bridge_dst / "sidecars" / "bridge" / "config.json"
+            existing_bridge_cfg = _read_json_safe(bridge_cfg_path)
+            bridge_overrides: Dict[str, Any] = {
+                "feishu_profile": eff_bridge_profile,
+                "owner_open_id": args.owner_open_id if args.owner_open_id else None,
+                "owner_name": args.owner_name if args.owner_name else None,
+                "default_project_id": zpid if (zpid and not existing_bridge_cfg.get("default_project_id")) else None,
+                "ra_pipeline": {
+                    "jira_query_script": str((agy_pipe_dst / "scripts" / "jira_query.py").resolve()),
+                    "skill_path": str((agy_pipe_dst / "skills" / "ra-task-flow" / "SKILL.md").resolve()),
+                    "project_id": zpid if (zpid and not (existing_bridge_cfg.get("ra_pipeline") or {}).get("project_id")) else None,
+                },
+            }
+            _, bcfg_state = _merge_config_preserve(
+                SRC_BRIDGE / "sidecars" / "bridge" / "config.example.json",
+                bridge_cfg_path,
+                bridge_overrides,
+                dry_run=dry_run,
+            )
+            _render_template(
+                SRC_BRIDGE / "sidecars" / "bridge" / "sidecar.json.tmpl",
+                agy_bridge_dst / "sidecars" / "bridge" / "sidecar.json",
+                {
+                    "PYTHON_EXE": py_exe,
+                    "BRIDGE_MAIN_PY": str((agy_bridge_dst / "sidecars" / "bridge" / "main.py").resolve()),
+                },
+                dry_run=dry_run,
+            )
+            actions.append(
+                {
+                    "target": "agy:feishu-bridge",
+                    "dest": str(agy_bridge_dst),
+                    "files_synced": bcopied,
+                    "config_action": bcfg_state,
+                    "sidecar_rendered": True,
+                }
+            )
+
+    # 2. Non-AGY agents (Claude Code / Codex / Trae) -> shared standalone core ~/.ra-task-pipeline
+    non_agy = [a for a in target_agents if a != "agy"]
+    if non_agy:
+        core_dst = home / ".ra-task-pipeline"
+        core_copied = _sync_tree(
+            SRC_PIPELINE,
+            core_dst,
+            exclude_rel={
+                "config.json",
+                "hooks.json",
+                "plugin.json",
+                "sidecars/coordinator/sidecar.json",
+                "skills/ra-task-flow/references/manager-agent-runbook.md",
+            },
+            dry_run=dry_run,
+            adapt_md_core_root=core_dst,
+            adapt_md_project_root=proj_root,
+            agent_name=non_agy[0],
+        )
+        standalone_db = core_dst / "data" / "coordinator.sqlite"
+        core_has_cfg = (core_dst / "config.json").is_file()
+        core_overrides: Dict[str, Any] = {
+            "project_root": proj_root if args.project_root or not core_has_cfg else None,
+            "engine_root": args.engine_root if args.engine_root is not None else None,
+            "ue_build_config": (
+                args.ue_build_config
+                if args.ue_build_config is not None
+                else (detected_build_cfg if (detected_build_cfg and not core_has_cfg) else None)
+            ),
+            "archive_doc_dir": args.archive_doc_dir if args.archive_doc_dir is not None else None,
+            "require_pie_visual_evidence": args.pie_evidence_gate,
+            "jira_non_technical_comment_policy": args.jira_non_tech_policy,
+            "coordinator_mode": "standalone",
+            "standalone_daemon_autostart": True if not core_has_cfg else None,
+            "coordinator_db_path": str(standalone_db) if not core_has_cfg else None,
+            "feishu_notify_enabled": feishu_notify_enabled if (args.feishu_mode or not core_has_cfg) else None,
+            "feishu_profile": args.feishu_profile if args.feishu_profile is not None else None,
+            "owner_open_id": args.owner_open_id if args.owner_open_id else None,
+        }
+        _, core_cfg_state = _merge_config_preserve(
+            SRC_PIPELINE / "config.example.json",
+            core_dst / "config.json",
+            core_overrides,
+            dry_run=dry_run,
+        )
+        # Generate one-click windowless monitor.bat + daemon control .bat wrappers inside ~/.ra-task-pipeline/
+        monitor_bat = _write_monitor_bat(core_dst, py_exe=py_exe, pyw_exe=pyw_exe, dry_run=dry_run)
+        daemon_bats = _write_daemon_bats(core_dst, py_exe=py_exe, dry_run=dry_run)
+        primary_monitor_bat = monitor_bat
+        actions.append(
+            {
+                "target": "standalone:core",
+                "dest": str(core_dst),
+                "files_synced": core_copied,
+                "config_action": core_cfg_state,
+                "monitor_shortcut": str(monitor_bat),
+                "daemon_shortcuts": daemon_bats,
+            }
+        )
+
+        for agent_name in non_agy:
+            if args.skills_dir and len(non_agy) == 1:
+                skills_root = Path(args.skills_dir)
+            elif agent_name == "claude":
+                skills_root = home / ".claude" / "skills"
+            elif agent_name == "codex":
+                skills_root = home / ".codex" / "skills"
+            else:
+                skills_root = home / ".trae" / "skills"
+
+            skills_copied = 0
+            for sname in ALL_PIPELINE_SKILLS:
+                src_skill = SRC_PIPELINE / "skills" / sname
+                if src_skill.is_dir():
+                    skills_copied += _sync_tree(
+                        src_skill,
+                        skills_root / sname,
+                        exclude_rel=NON_AGY_EXCLUDED_SKILL_RELPATHS,
+                        dry_run=dry_run,
+                        adapt_md_core_root=core_dst,
+                        adapt_md_project_root=proj_root,
+                        agent_name=agent_name,
+                    )
+            entry: Dict[str, Any] = {
+                "target": f"{agent_name}:skills",
+                "dest": str(skills_root),
+                "files_synced": skills_copied,
+            }
+
+            if agent_name == "claude" and not args.no_claude_hook:
+                settings_path = home / ".claude" / "settings.json"
+                if dry_run:
+                    entry["claude_hook"] = {"action": "dry_run", "settings_path": str(settings_path)}
+                else:
+                    entry["claude_hook"] = install_claude_hook(
+                        settings_path,
+                        py_exe,
+                        core_dst / "scripts" / "coord_hook.py",
+                    )
+            actions.append(entry)
+
+        if args.with_standalone_daemon and not dry_run:
+            r = subprocess.run(
+                [py_exe, str(core_dst / "scripts" / "ra_coord.py"), "daemon", "start", "--mode", "standalone"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            actions.append(
+                {
+                    "target": "standalone:daemon",
+                    "started": r.returncode == 0,
+                    "output": (r.stdout or r.stderr or "").strip()[:300],
+                }
+            )
+
+    if getattr(args, "desktop_shortcut", False) and primary_monitor_bat is not None:
+        desktop_dir = _resolve_desktop_dir(home, explicit_home=bool(args.home))
+        lnk_path = desktop_dir / DESKTOP_MONITOR_SHORTCUT_NAME
+        sc_res = _create_windows_shortcut(
+            lnk_path,
+            primary_monitor_bat,
+            working_dir=primary_monitor_bat.parent,
+            description="RA Task Pipeline Coordinator Live Monitor",
+            dry_run=dry_run,
+        )
+        actions.append({"target": "desktop_shortcut", **sc_res})
+
+    # Optional Jira / Jenkins local credential & endpoint updates (outside repo, never prints tokens)
+    ws_jira = discover_workspace_jira_transport(Path(proj_root))
+    ws_jenkins = discover_workspace_jenkins_url(Path(proj_root))
+
+    jira_url_arg = getattr(args, "jira_url", None)
+    jira_token_arg = getattr(args, "jira_token", None)
+    jira_adv_updates: Dict[str, str] = {}
+    for attr, key in (
+        ("jira_api_base", "api_base"),
+        ("jira_browse_url", "browse_url"),
+        ("jira_proxy_url", "proxy_url"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            jira_adv_updates[key] = str(val).strip()
+
+    has_jira_change = (
+        jira_url_arg is not None
+        or bool(jira_token_arg and str(jira_token_arg).strip())
+        or bool(jira_adv_updates)
+    )
+    if has_jira_change:
+        jpath = home / ".jira" / "credentials.json"
+        existing_j = _read_json_safe(jpath)
+        existed_j = jpath.is_file()
+        merged_j = dict(existing_j)
+        fields_updated: List[str] = []
+
+        def _same_host(u1: str, u2: str) -> bool:
+            if not u1 or not u2:
+                return False
+            return urllib.parse.urlsplit(u1).netloc.lower() == urllib.parse.urlsplit(u2).netloc.lower()
+
+        ws_home = str(ws_jira.get("homepage") or "")
+        if jira_url_arg is not None:
+            norm_home = normalize_service_homepage(str(jira_url_arg))
+            if norm_home:
+                merged_j["url"] = norm_home
+                if ws_home and _same_host(norm_home, ws_home):
+                    merged_j["browse_url"] = str(ws_jira.get("browse_url") or f"{norm_home}/browse")
+                    merged_j["api_base"] = str(ws_jira.get("api_base") or f"{norm_home}/rest/api/2")
+                    merged_j["proxy_url"] = str(ws_jira.get("proxy_url") or "")
+                else:
+                    merged_j["browse_url"] = f"{norm_home}/browse"
+                    merged_j["api_base"] = f"{norm_home}/rest/api/2"
+                    merged_j["proxy_url"] = ""
+                fields_updated.extend(["url", "browse_url", "api_base", "proxy_url"])
+            else:
+                # Cleared explicit URL: re-inherit workspace discovery if available, else clear endpoints
+                if ws_home:
+                    merged_j["url"] = ws_home
+                    merged_j["browse_url"] = str(ws_jira.get("browse_url") or "")
+                    merged_j["api_base"] = str(ws_jira.get("api_base") or "")
+                    merged_j["proxy_url"] = str(ws_jira.get("proxy_url") or "")
+                else:
+                    for k in ("url", "browse_url", "api_base", "proxy_url"):
+                        merged_j[k] = ""
+                fields_updated.extend(["url", "browse_url", "api_base", "proxy_url"])
+        elif not str(merged_j.get("api_base") or "").strip() and ws_home:
+            # User provided token (or other update) without explicit URL; populate workspace transport automatically
+            existing_home = normalize_service_homepage(str(merged_j.get("url") or merged_j.get("homepage") or ""))
+            if not existing_home or _same_host(existing_home, ws_home):
+                merged_j["url"] = ws_home
+                merged_j["browse_url"] = str(ws_jira.get("browse_url") or f"{ws_home}/browse")
+                merged_j["api_base"] = str(ws_jira.get("api_base") or f"{ws_home}/rest/api/2")
+                merged_j["proxy_url"] = str(ws_jira.get("proxy_url") or "")
+                fields_updated.extend(["url", "browse_url", "api_base", "proxy_url"])
+            else:
+                merged_j["browse_url"] = f"{existing_home}/browse"
+                merged_j["api_base"] = f"{existing_home}/rest/api/2"
+                merged_j["proxy_url"] = ""
+                fields_updated.extend(["browse_url", "api_base", "proxy_url"])
+
+        for k, v in jira_adv_updates.items():
+            merged_j[k] = v
+            if k not in fields_updated:
+                fields_updated.append(k)
+
+        tok_updated = False
+        if jira_token_arg is not None and str(jira_token_arg).strip():
+            merged_j["token"] = str(jira_token_arg).strip()
+            tok_updated = True
+
+        if not dry_run:
+            _write_json_atomic(jpath, merged_j)
+        actions.append(
+            {
+                "target": "credentials:jira",
+                "dest": str(jpath),
+                "action": "updated" if existed_j else "created",
+                "fields_updated": list(dict.fromkeys(fields_updated)),
+                "token_updated": tok_updated,
+                "auto_discovered_from": str(ws_jira.get("source") or "") if (ws_home and merged_j.get("api_base") == ws_jira.get("api_base")) else "",
+            }
+        )
+
+    jenkins_updates: Dict[str, str] = {}
+    for attr, key in (
+        ("jenkins_url", "url"),
+        ("jenkins_user", "user"),
+        ("jenkins_token", "token"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            s = str(val).strip()
+            if key == "token":
+                if s:
+                    jenkins_updates[key] = s
+            elif key == "url":
+                jenkins_updates[key] = normalize_service_homepage(s) if s else ""
+            else:
+                jenkins_updates[key] = s
+    if jenkins_updates:
+        kpath = home / ".jenkins" / "credentials.json"
+        existing_k = _read_json_safe(kpath)
+        existed_k = kpath.is_file()
+        merged_k = dict(existing_k)
+        merged_k.update(jenkins_updates)
+        if not str(merged_k.get("url") or "").strip() and ws_jenkins.get("url"):
+            merged_k["url"] = str(ws_jenkins["url"])
+            if "url" not in jenkins_updates:
+                jenkins_updates["url"] = merged_k["url"]
+        if not dry_run:
+            _write_json_atomic(kpath, merged_k)
+        actions.append(
+            {
+                "target": "credentials:jenkins",
+                "dest": str(kpath),
+                "action": "updated" if existed_k else "created",
+                "fields_updated": [k for k in jenkins_updates.keys() if k != "token"],
+                "token_updated": "token" in jenkins_updates,
+                "auto_discovered_from": str(ws_jenkins.get("source") or "") if (ws_jenkins.get("url") and merged_k.get("url") == ws_jenkins.get("url")) else "",
+            }
+        )
+
+    result = {
+        "ok": True,
+        "dry_run": dry_run,
+        "agents": target_agents,
+        "project_root": proj_root,
+        "feishu_mode": feishu_mode,
+        "actions": actions,
+        "warnings": warnings,
+        "next_steps": [
+            f'py -3 "{REPO_ROOT / "install.py"}" doctor --project-root "{proj_root}"'
+            + (f' --home "{home}"' if args.home else ""),
+        ],
+    }
+    if "agy" in target_agents:
+        result["next_steps"].append("In Antigravity UI: enable plugin [RA Task Delivery Pipeline](customization://ra-task-pipeline) and toggle Sidecar(s) in [Open Automations Dashboard](sidecar://dashboard).")
+        result["next_steps"].append(
+            f'Optional standalone Coordinator Monitor GUI: double-click "{home / ".gemini" / "config" / "plugins" / "ra-task-pipeline" / "monitor.bat"}"'
+        )
+        if feishu_mode == "bridge":
+            result["next_steps"].append("Enable companion plugin [Feishu Bridge](customization://feishu-bridge) after setting owner_open_id in its config.json.")
+    if non_agy and not args.with_standalone_daemon:
+        result["next_steps"].append(
+            f'Optional standalone daemon: double-click "{home / ".ra-task-pipeline" / "daemon_start.bat"}" (or run ra_coord.py daemon start)'
+        )
+    if non_agy:
+        result["next_steps"].append(
+            f'Open live Standalone Coordinator Monitor GUI anytime: double-click "{home / ".ra-task-pipeline" / "monitor.bat"}" (or run ra_coord.py dashboard)'
+        )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    home = _resolve_home(args)
+    probe = _probe_environment(home, args.project_root or "")
+    checks: List[Dict[str, Any]] = []
+
+    def _add(name: str, status: str, detail: str) -> None:
+        checks.append({"check": name, "status": status, "detail": detail})
+
+    _add("python", "PASS" if probe["python"]["supported"] else "FAIL", f"{probe['python']['version']} ({probe['python']['executable']})")
+    _add("svn", "PASS" if probe["tools"]["svn"] else "FAIL", probe["tools"]["svn"] or "svn not found in PATH")
+    _add("project_root", "PASS" if probe["project"]["found"] else "WARN", probe["project"]["root"])
+    _add(
+        "agent_runtime_verification_docs",
+        "PASS" if probe["project"]["has_arv_docs"] else "WARN",
+        "Docs present" if probe["project"]["has_arv_docs"] else "Missing Plugins/GameFeatures/AgentRuntimeVerification/Docs (svn update)",
+    )
+    _add(
+        "editor_probe_script",
+        "PASS" if probe["project"]["has_editor_probe_script"] else "WARN",
+        "Get-ProjectRAEditorEnvironment.ps1 found" if probe["project"]["has_editor_probe_script"] else "Missing Tools/Scripts/Get-ProjectRAEditorEnvironment.ps1",
+    )
+    jira_missing = []
+    if not (probe["credentials"]["jira_effective_url"] or probe["credentials"]["jira_api_base"]):
+        jira_missing.append("url (Jira homepage)")
+    if not probe["credentials"]["jira_has_token"]:
+        jira_missing.append("token")
+    jira_disc = probe["credentials"].get("jira_discovered") or {}
+    jira_disp = probe["credentials"]["jira_effective_url"] or probe["credentials"]["jira_api_base"]
+    if jira_disc.get("source") and (not probe["credentials"]["jira_api_base"] or jira_disc.get("homepage") == probe["credentials"]["jira_effective_url"]):
+        jira_disp = f"{jira_disp} (workspace auto-discovery: {jira_disc['source']})"
+    _add(
+        "jira_credentials",
+        "PASS" if probe["credentials"]["jira_ready"] else "WARN",
+        (
+            f"Configured ({jira_disp})"
+            if probe["credentials"]["jira_ready"]
+            else f"Optional/Unconfigured (missing {', '.join(jira_missing)} in ~/.jira/credentials.json; set via install_gui.bat to enable Jira automation)"
+        ),
+    )
+    jk_missing = []
+    if not probe["credentials"]["jenkins_effective_url"]:
+        jk_missing.append("url")
+    if not probe["credentials"]["jenkins_user"]:
+        jk_missing.append("user")
+    if not probe["credentials"]["jenkins_has_token"]:
+        jk_missing.append("token")
+    jk_disc = probe["credentials"].get("jenkins_discovered") or {}
+    jk_disp = probe["credentials"]["jenkins_effective_url"]
+    if jk_disc.get("source") and not probe["credentials"]["jenkins_url"]:
+        jk_disp = f"{jk_disp} (workspace auto-discovery: {jk_disc['source']})"
+    _add(
+        "jenkins_credentials",
+        "PASS" if probe["credentials"]["jenkins_ready"] else "WARN",
+        (
+            f"Configured ({jk_disp})"
+            if probe["credentials"]["jenkins_ready"]
+            else f"Optional/Unconfigured (missing {', '.join(jk_missing)} in ~/.jenkins/credentials.json; set via install_gui.bat to enable Jenkins watching)"
+        ),
+    )
+
+    # Inspect installed plugin / standalone core configs
+    agy_pipe = home / ".gemini" / "config" / "plugins" / "ra-task-pipeline"
+    standalone_core = home / ".ra-task-pipeline"
+    active_core = agy_pipe if agy_pipe.is_dir() else (standalone_core if standalone_core.is_dir() else None)
+
+    if active_core is None:
+        _add("installation", "FAIL", "Neither AGY plugin nor ~/.ra-task-pipeline installed yet. Run `install.py install`.")
+    else:
+        cfg = _read_json_safe(active_core / "config.json")
+        _add("installation", "PASS", f"Installed at {active_core} (mode={cfg.get('coordinator_mode', 'agy')})")
+        if active_core == agy_pipe:
+            sc_path = agy_pipe / "sidecars" / "coordinator" / "sidecar.json"
+            _add("agy_coordinator_sidecar_json", "PASS" if sc_path.is_file() else "FAIL", str(sc_path))
+
+        # Feishu check
+        notify_on = bool(cfg.get("feishu_notify_enabled", True))
+        if not notify_on:
+            _add("feishu", "PASS", "Local-only mode (feishu_notify_enabled=false)")
+        elif not probe["feishu"]["installed"]:
+            _add("feishu", "WARN", f"feishu_notify_enabled=true but feishu-cli not found in PATH (install from {FEISHU_CLI_REPO_URL} or set feishu_notify_enabled=false)")
+        else:
+            oid = str(cfg.get("owner_open_id") or "").strip()
+            if not oid:
+                bcfg = _read_json_safe(home / ".gemini" / "config" / "plugins" / "feishu-bridge" / "sidecars" / "bridge" / "config.json")
+                oid = str(bcfg.get("owner_open_id") or "").strip()
+            _add(
+                "feishu",
+                "PASS" if oid else "WARN",
+                f"feishu-cli OK (profile={cfg.get('feishu_profile') or '<default/active>'}, owner_open_id={'SET' if oid else 'EMPTY'})",
+            )
+
+        # Coordinator DB & daemon heartbeat check
+        db_path = Path(
+            str(
+                cfg.get("coordinator_db_path")
+                or (home / ".gemini" / "antigravity" / "sidecar_data" / "ra-task-pipeline" / "coordinator" / "data" / "coordinator.sqlite")
+            )
+        )
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    hb = dict(conn.execute("SELECT key, value FROM kv WHERE key IN ('daemon_heartbeat_at','daemon_pid','daemon_mode')").fetchall())
+                finally:
+                    conn.close()
+                hb_at = float(hb.get("daemon_heartbeat_at") or 0)
+                age = int(time.time() - hb_at) if hb_at > 0 else -1
+                alive = 0 <= age <= 60
+                _add(
+                    "coordinator_daemon",
+                    "PASS" if alive else "WARN",
+                    f"{'ALIVE' if alive else 'OFFLINE'} (pid={hb.get('daemon_pid', '-')}, mode={hb.get('daemon_mode', '-')}, hb_age={age}s)",
+                )
+            except Exception as ex:
+                _add("coordinator_daemon", "WARN", f"Could not inspect {db_path}: {ex}")
+        else:
+            _add("coordinator_daemon", "WARN", f"Coordinator DB not initialized yet ({db_path}); will auto-create on first use.")
+
+        if args.live:
+            py_exe = _console_python_exe()
+            live_env = dict(os.environ)
+            if probe["project"]["root"]:
+                live_env["RA_PROJECT_ROOT"] = probe["project"]["root"]
+            if probe["credentials"]["jira_ready"]:
+                r = subprocess.run(
+                    [py_exe, str(active_core / "skills" / "jira-ra-ops" / "scripts" / "jira_api.py"), "whoami"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    env=live_env,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                _add("jira_live_whoami", "PASS" if r.returncode == 0 else "FAIL", (r.stdout or r.stderr or "").strip()[:160])
+            if probe["credentials"]["jenkins_ready"]:
+                r = subprocess.run(
+                    [py_exe, str(active_core / "skills" / "jenkins-ra-ops" / "scripts" / "jenkins_ra.py"), "whoami"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    env=live_env,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                _add("jenkins_live_whoami", "PASS" if r.returncode == 0 else "FAIL", (r.stdout or r.stderr or "").strip()[:160])
+
+    # Check Claude hook if Claude detected
+    claude_settings = home / ".claude" / "settings.json"
+    if claude_settings.is_file():
+        raw_cs = claude_settings.read_text(encoding="utf-8-sig", errors="ignore")
+        if "coord_hook.py" in raw_cs:
+            _add("claude_pretooluse_hook", "PASS", f"Installed in {claude_settings}")
+
+    has_fail = any(c["status"] == "FAIL" for c in checks)
+    payload = {"ok": not has_fail, "checks": checks}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("=== RA Agent Toolkit Doctor ===")
+        for c in checks:
+            print(f"  [{c['status']:4s}] {c['check']:32s} {c['detail']}")
+    return 1 if has_fail else 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    home = _resolve_home(args)
+    probe = _probe_environment(home, "")
+    target_agents = _resolve_target_agents(args.agent, probe)
+    confirm = bool(args.confirm)
+    removed: List[str] = []
+
+    def _rm_dir(p: Path) -> None:
+        if not p.exists():
+            return
+        removed.append(str(p))
+        if confirm:
+            shutil.rmtree(p)
+
+    if "agy" in target_agents:
+        _rm_dir(home / ".gemini" / "config" / "plugins" / "ra-task-pipeline")
+        if args.with_bridge:
+            _rm_dir(home / ".gemini" / "config" / "plugins" / "feishu-bridge")
+
+    non_agy = [a for a in target_agents if a != "agy"]
+    if non_agy:
+        core_dst = home / ".ra-task-pipeline"
+        if confirm and (core_dst / "scripts" / "ra_coord.py").is_file():
+            subprocess.run(
+                [_console_python_exe(), str(core_dst / "scripts" / "ra_coord.py"), "daemon", "stop"],
+                capture_output=True,
+                timeout=10,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        for a in non_agy:
+            sroot = Path(args.skills_dir) if (args.skills_dir and len(non_agy) == 1) else (home / f".{a}" / "skills")
+            for sname in ALL_PIPELINE_SKILLS:
+                _rm_dir(sroot / sname)
+            if a == "claude":
+                csettings = home / ".claude" / "settings.json"
+                if csettings.is_file():
+                    removed.append(f"hook:{csettings}")
+                    if confirm:
+                        uninstall_claude_hook(csettings)
+        _rm_dir(core_dst)
+
+    # Remove Desktop monitor shortcut if no remaining installation needs it
+    desktop_lnk = _resolve_desktop_dir(home, explicit_home=bool(args.home)) / DESKTOP_MONITOR_SHORTCUT_NAME
+    if desktop_lnk.is_file():
+        agy_still_installed = (home / ".gemini" / "config" / "plugins" / "ra-task-pipeline").is_dir() and "agy" not in target_agents
+        sa_still_installed = (home / ".ra-task-pipeline").is_dir() and not non_agy
+        if not agy_still_installed and not sa_still_installed:
+            removed.append(str(desktop_lnk))
+            if confirm:
+                desktop_lnk.unlink(missing_ok=True)
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "mode": "applied" if confirm else "dry_run",
+                "targets": removed,
+                "hint": "" if confirm else "Pass --confirm to execute removal.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    import gui
+
+    sub_argv: List[str] = ["--tab", args.tab]
+    if args.port:
+        sub_argv.extend(["--port", str(args.port)])
+    if args.no_open:
+        sub_argv.append("--no-open")
+    if args.browser_tab:
+        sub_argv.append("--browser-tab")
+    if args.home:
+        sub_argv.extend(["--home", args.home])
+    return gui.main(sub_argv)
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    import coord_dashboard
+
+    sub_argv: List[str] = []
+    if args.port:
+        sub_argv.extend(["--port", str(args.port)])
+    if args.no_open:
+        sub_argv.append("--no-open")
+    if args.browser_tab:
+        sub_argv.append("--browser-tab")
+    return coord_dashboard.main(sub_argv)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Installer, upgrader, and health doctor for ra-agent-toolkit.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_probe = sub.add_parser("probe", help="Inspect local Python, Zero repo, installed agents, credentials, and feishu-cli")
+    p_probe.add_argument("--project-root", default="")
+    p_probe.add_argument("--home", default="", help=argparse.SUPPRESS)
+    p_probe.add_argument("--json", action="store_true")
+    p_probe.set_defaults(func=cmd_probe)
+
+    for cname in ("install", "update"):
+        pi = sub.add_parser(cname, help=f"{cname.capitalize()} ra-task-pipeline (and optional feishu-bridge) for target Agent(s)")
+        pi.add_argument("--agent", default="auto", help="auto | agy | claude | codex | trae | comma-separated")
+        pi.add_argument("--project-root", default="", help="Path to Zero SVN checkout (default: auto-detect or C:\\Zero)")
+        pi.add_argument("--engine-root", default=None, help="Optional UE engine source dir (e.g. C:\\RAEngine\\ZeroEngine) excluded from root-cause edits")
+        pi.add_argument("--ue-build-config", default=None, help="Optional preferred UE C++ build configuration (default: auto-detect latest in Binaries/Win64)")
+        pi.add_argument("--archive-doc-dir", default=None, help="Optional personal archive dir relative to project_root or absolute (default: empty)")
+        pi.add_argument("--pie-evidence-gate", dest="pie_evidence_gate", action="store_true", default=None, help="Enforce hard gate for PIE after/rounds screenshots at VERIFY_PASSED")
+        pi.add_argument("--no-pie-evidence-gate", dest="pie_evidence_gate", action="store_false", help="Downgrade missing PIE after/rounds screenshots from hard gate error to warning")
+        pi.add_argument("--jira-non-tech-policy", dest="jira_non_tech_policy", action="store_true", default=None, help="Enable non-technical Jira comment style requirement")
+        pi.add_argument("--no-jira-non-tech-policy", dest="jira_non_tech_policy", action="store_false", help="Disable non-technical Jira comment style requirement")
+        pi.add_argument("--feishu-mode", default="", choices=["", "none", "notify", "bridge"], help="Tier 0 (none) / Tier 1 (notify) / Tier 2 (bridge, AGY only)")
+        pi.add_argument("--with-bridge", action="store_true", help="Alias for --feishu-mode bridge (AGY only)")
+        pi.add_argument("--force-bridge", action="store_true", help="Allow installing feishu-bridge even if an active feishu-cli WS consumer is detected")
+        pi.add_argument("--feishu-profile", default=None, help="feishu-cli profile name for ra-task-pipeline (empty string uses active/legacy layout)")
+        pi.add_argument("--bridge-profile", default=None, help="Dedicated feishu-cli profile for feishu-bridge WebSocket Bot")
+        pi.add_argument("--owner-open-id", default="", help="Your Feishu user open_id (ou_xxx) for notifications / bridge Owner AuthZ")
+        pi.add_argument("--owner-name", default="", help="Optional display name for feishu-bridge")
+        pi.add_argument("--skills-dir", default="", help="Override global skills target dir for codex/trae")
+        pi.add_argument("--no-claude-hook", action="store_true", help="Skip merging PreToolUse hook into ~/.claude/settings.json")
+        pi.add_argument("--with-standalone-daemon", action="store_true", help="Start standalone background coordinator daemon for non-AGY agents")
+        pi.add_argument("--desktop-shortcut", action="store_true", help="Create Windows Desktop shortcut for the independent Coordinator Monitor")
+        pi.add_argument("--jira-url", default=None, help="Optional Jira homepage URL (API/proxy transport is auto-discovered from workspace or derived as REST v2)")
+        pi.add_argument("--jira-api-base", default=None, help=argparse.SUPPRESS)
+        pi.add_argument("--jira-browse-url", default=None, help=argparse.SUPPRESS)
+        pi.add_argument("--jira-proxy-url", default=None, help=argparse.SUPPRESS)
+        pi.add_argument("--jira-token", default=None, help="Optional Jira PAT written to ~/.jira/credentials.json (never echoed)")
+        pi.add_argument("--jenkins-url", default=None, help="Optional Jenkins homepage URL written to ~/.jenkins/credentials.json (auto-discovered from workspace if omitted)")
+        pi.add_argument("--jenkins-user", default=None, help="Optional Jenkins username written to ~/.jenkins/credentials.json")
+        pi.add_argument("--jenkins-token", default=None, help="Optional Jenkins API token written to ~/.jenkins/credentials.json (never echoed)")
+        pi.add_argument("--dry-run", action="store_true")
+        pi.add_argument("--home", default="", help=argparse.SUPPRESS)
+        pi.set_defaults(func=cmd_install)
+
+    p_doc = sub.add_parser("doctor", help="Verify installed plugins, credentials, Feishu config, and Coordinator health")
+    p_doc.add_argument("--project-root", default="")
+    p_doc.add_argument("--live", action="store_true", help="Also run live Jira/Jenkins whoami checks")
+    p_doc.add_argument("--home", default="", help=argparse.SUPPRESS)
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_un = sub.add_parser("uninstall", help="Remove installed plugins/skills/hooks (dry-run unless --confirm)")
+    p_un.add_argument("--agent", default="auto")
+    p_un.add_argument("--with-bridge", action="store_true")
+    p_un.add_argument("--skills-dir", default="")
+    p_un.add_argument("--confirm", action="store_true")
+    p_un.add_argument("--home", default="", help=argparse.SUPPRESS)
+    p_un.set_defaults(func=cmd_uninstall)
+
+    p_gui = sub.add_parser("gui", help="Launch zero-dependency isolated-window Installer & Doctor WebGUI")
+    p_gui.add_argument("--tab", default="install", choices=["install", "doctor"])
+    p_gui.add_argument("--port", type=int, default=0)
+    p_gui.add_argument("--no-open", action="store_true")
+    p_gui.add_argument("--browser-tab", action="store_true")
+    p_gui.add_argument("--home", default="", help=argparse.SUPPRESS)
+    p_gui.set_defaults(func=cmd_gui)
+
+    p_mon = sub.add_parser("monitor", help="Launch the independent Coordinator Monitor WebGUI")
+    p_mon.add_argument("--port", type=int, default=0)
+    p_mon.add_argument("--no-open", action="store_true")
+    p_mon.add_argument("--browser-tab", action="store_true")
+    p_mon.set_defaults(func=cmd_monitor)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    configure_utf8_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as ex:
+        print(json.dumps({"ok": False, "error": str(ex)}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

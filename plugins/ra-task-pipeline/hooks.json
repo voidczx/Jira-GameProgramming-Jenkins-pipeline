@@ -1,0 +1,16 @@
+{
+  "ra-coord-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|mcp_tool|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 scripts/coord_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

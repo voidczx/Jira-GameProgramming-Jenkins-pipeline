@@ -1,0 +1,11 @@
+{
+  "name": "feishu-bridge",
+  "displayName": "Feishu Bridge (Personal Dev Assistant)",
+  "version": "1.0.0",
+  "description": "Cohesive personal dev assistant plugin bridging Feishu Bot to local Antigravity conversations (list, attach, create, watch/unwatch, archive/unarchive, image attachments, and Feishu doc/wiki reading).",
+  "suggestedPrompts": [
+    "查看当前飞书远程桥接状态和正在监听的 Antigravity 会话",
+    "读取我提供的飞书文档或截图，结合当前工作区代码给出分析",
+    "查看飞书桥接插件的本机存储占用并预览过期附件与日志清理"
+  ]
+}

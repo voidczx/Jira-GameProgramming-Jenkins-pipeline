@@ -1,0 +1,50 @@
+{
+  "project_root": "C:\\Zero",
+  "engine_root": "",
+  "ue_build_config": "",
+  "zero_project_id": "",
+  "coordinator_mode": "agy",
+  "standalone_daemon_autostart": true,
+  "require_pie_visual_evidence": true,
+  "jira_non_technical_comment_policy": true,
+  "archive_doc_dir": "",
+  "feishu_notify_enabled": true,
+  "feishu_profile": "",
+  "owner_open_id": "",
+  "feishu_coord_notify_enabled": true,
+  "feishu_coord_notify_events": [
+    "TASK_REGISTER",
+    "TASK_PHASE_CHANGE",
+    "TASK_CLOSE"
+  ],
+  "coordinator_poll_sec": 10,
+  "editor_probe_interval_sec": 20,
+  "lease_ttl_sec": 1800,
+  "idle_with_lease_sec": 120,
+  "missed_schedule_grace_sec": 30,
+  "bg_cmd_silent_sec": 180,
+  "waiting_alert_sec": 180,
+  "max_auto_nudges": 2,
+  "spin_step_threshold": 450,
+  "spin_emergency_threshold": 700,
+  "compaction_loop_count": 2,
+  "compaction_window_sec": 1800,
+  "compaction_loop_min_steps": 80,
+  "external_editor_grace_sec": 15,
+  "manager_model": "pro",
+  "manager_retire_grace_sec": 180,
+  "manager_waiting_retire_grace_sec": 0,
+  "session_archive_idle_grace_sec": 5,
+  "agent_editor_idle_reap_sec": 120,
+  "warm_editor_max_skips": 3,
+  "default_jenkins_folder": "RA",
+  "default_jenkins_jobs": [
+    "Editor"
+  ],
+  "jenkins_poll_sec": 30,
+  "jenkins_settle_sec": 35,
+  "jenkins_timeout_min": 90,
+  "jenkins_rebuild_overrides": [
+    "SKIP_FETCH_ENGINE=true"
+  ]
+}

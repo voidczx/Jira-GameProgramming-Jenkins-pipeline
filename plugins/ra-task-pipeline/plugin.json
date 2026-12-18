@@ -1,0 +1,12 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ra-task-pipeline",
+  "displayName": "RA Task Delivery Pipeline",
+  "version": "2.0.0",
+  "description": "Self-contained personal ProjectRA/Zero delivery plugin bundling progressive-disclosure /ra-task-flow orchestration, Jira ops (with lossless attachment download), Feishu content reader, PIE bugfix/feature verification, Jenkins RA/Editor zero-token watch, a persistent Coordinator Sidecar + PreToolUse guard for Editor/PIE leasing and anti-stall supervision, and lazy-wake/auto-retire fallback Manager Agent control.",
+  "suggestedPrompts": [
+    "启动 /ra-task-flow 排查并修复一个 Jira 缺陷单，自动接管或初始化工作区并通过协调器租用 Editor/PIE 资源",
+    "启动 /ra-task-flow 读取 Jira 需求单及关联飞书文档/云表格，按验收矩阵执行自检并跟进提交与打板",
+    "查看 RA 任务协调器看板状态（活跃任务、拟改文件冲突、Editor/PIE 租约队列与保底大脑状态）"
+  ]
+}

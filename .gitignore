@@ -1,0 +1,32 @@
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Machine-local runtime configs & credentials (NEVER commit!)
+config.json
+sidecar.json
+credentials.json
+*.local.json
+.env
+.env.*
+
+# Runtime databases, logs, temp outputs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.tmp/
+tmp/
+
+# Local unit tests (kept locally for regression checks, excluded from public repo)
+tests/
+**/test_*.py
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

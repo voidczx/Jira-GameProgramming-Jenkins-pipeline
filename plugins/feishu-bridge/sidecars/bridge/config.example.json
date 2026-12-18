@@ -1,0 +1,32 @@
+{
+  "feishu_profile": "",
+  "owner_open_id": "",
+  "owner_name": "",
+  "default_project_id": "",
+  "default_model": "inherit",
+  "ra_pipeline": {
+    "jira_query_script": "",
+    "skill_path": "",
+    "project_id": "",
+    "default_model": "inherit",
+    "default_jira_project": "RA",
+    "script_timeout_sec": 25
+  },
+  "watch_poll_interval_sec": 2.5,
+  "max_chunk_chars": 6000,
+  "overflow_to_doc_enabled": true,
+  "overflow_doc_chars": 6000,
+  "overflow_doc_bytes": 20000,
+  "retention": {
+    "gc_hour": 3,
+    "gc_minute": 30,
+    "attachments_days": 7,
+    "attachments_max_mb": 200,
+    "docs_days": 14,
+    "docs_max_mb": 200,
+    "logs_days": 14,
+    "logs_max_mb": 100,
+    "routes_days": 30,
+    "audit_days": 14
+  }
+}
