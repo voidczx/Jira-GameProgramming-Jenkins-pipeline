@@ -122,6 +122,7 @@ def pick_directory_dialog(*, title: str = "选择目录", initial_dir: str = "")
             errors="replace",
             timeout=300,
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
         if r.returncode == 0 and r.stdout.strip():
             parsed = json.loads(r.stdout.strip().splitlines()[-1])
@@ -435,6 +436,21 @@ GUI_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <main>
   <!-- ==================== TAB 1: INSTALL ==================== -->
   <section id="tab-install" class="view active">
+    <div id="isolated-python-banner" class="alert info hidden" style="margin-top:0;margin-bottom:16px;padding:14px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+        <strong style="font-size:14px;" id="iso-py-title">🔒 已自动启用流水线专用隔离 Python（严格不外溢模式）</strong>
+        <button id="btn-open-iso-py-dir" class="btn-sm" type="button">📂 定位私有 Python 目录</button>
+      </div>
+      <div style="line-height:1.65;">
+        因本机未检测到合规的 Python 3.10+（或缺少 <code>sqlite3</code>），启动脚本已自动拉取绿色独立版 Python 至
+        <code id="iso-py-path">-</code>（内置 <code>sqlite3</code>）：
+        <ul style="margin:6px 0 0;padding-left:18px;">
+          <li><strong>绝对不外溢</strong>：未修改系统/用户 <code>PATH</code>、未写入 Windows 注册表、绝不覆盖或影响本机任何其他版本 Python；</li>
+          <li><strong>全链路绑定</strong>：本次安装的 Sidecar、Hook、Skills 指令与看门狗监控台均将自动绑定到此私有 Python 运行。</li>
+        </ul>
+      </div>
+    </div>
+
     <div class="card">
       <h2>
         <span>1. 本机环境探测摘要</span>
@@ -1195,6 +1211,10 @@ document.getElementById("btn-pick-project-root").onclick = () => pickFolderInto(
 document.getElementById("btn-pick-engine-root").onclick = () => pickFolderInto("inp-engine-root", "选择 UE 引擎源码目录", "engine_root", false);
 document.getElementById("btn-pick-archive-dir").onclick = () => pickFolderInto("inp-archive-dir", "选择个人技术留档目录", "archive_doc_dir", false);
 document.getElementById("btn-pick-skills-dir").onclick = () => pickFolderInto("inp-skills-dir", "选择自定义全局 Skills 目录", "", false);
+document.getElementById("btn-open-iso-py-dir").onclick = () => {
+  const isoDir = probeData && probeData.python && probeData.python.isolated_dir;
+  openDirPath(isoDir || "");
+};
 document.getElementById("btn-open-feishu-dir").onclick = () => {
   const fi = (probeData && probeData.feishu) || {};
   const val = document.getElementById("inp-feishu-profile").value.trim() || fi.active_profile || "";
@@ -1221,7 +1241,21 @@ document.getElementById("btn-probe-project").onclick = () => { clearTimeout(proj
 
 function renderProbeBadges(p) {
   const pills = [];
-  pills.push(`<span class="pill ${p.python.supported?'ok':'err'}">Python ${esc(p.python.version)}</span>`);
+  const pyIso = !!(p.python && p.python.isolated);
+  const sqVer = (p.python && p.python.sqlite_version) ? ` · SQLite ${p.python.sqlite_version}` : "";
+  const pyLabel = pyIso
+    ? `🔒 私有隔离 Python ${p.python.version}${sqVer}`
+    : `Python ${p.python.version}${sqVer}`;
+  pills.push(`<span class="pill ${p.python.supported?(pyIso?'info':'ok'):'err'}">${esc(pyLabel)}</span>`);
+  const isoBanner = document.getElementById("isolated-python-banner");
+  if (pyIso) {
+    isoBanner.classList.remove("hidden");
+    document.getElementById("iso-py-title").textContent =
+      `🔒 已自动启用流水线专用隔离 Python ${p.python.version}（严格不外溢模式）`;
+    document.getElementById("iso-py-path").textContent = p.python.executable || p.python.isolated_dir || "";
+  } else {
+    isoBanner.classList.add("hidden");
+  }
   pills.push(`<span class="pill ${p.tools.svn?'ok':'err'}">SVN ${p.tools.svn?'OK':'缺失'}</span>`);
   pills.push(`<span class="pill ${p.project.found?'ok':'warn'}">Zero: ${esc(p.project.root)}</span>`);
   pills.push(`<span class="pill ${p.project.detected_ue_build_config?'info':'warn'}">UE Build: ${esc(p.project.detected_ue_build_config || '未探测到')}</span>`);

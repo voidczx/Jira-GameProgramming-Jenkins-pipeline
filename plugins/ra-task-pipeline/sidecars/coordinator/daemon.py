@@ -20,8 +20,15 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SCRIPT_DIR.parent.parent
+_SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from agent_bridge import (
     AgentBridgeError,
@@ -39,10 +46,9 @@ from ag_runtime import (
     send_feishu_alert,
     terminate_agent_editor,
 )
+from common import python_cli_prefix
 from store import CoordinatorStore, now_ts
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PLUGIN_ROOT = SCRIPT_DIR.parent.parent
 MANAGER_RUNBOOK_PATH = PLUGIN_ROOT / "skills" / "ra-task-flow" / "references" / "manager-agent-runbook.md"
 RA_COORD_PATH = PLUGIN_ROOT / "scripts" / "ra_coord.py"
 
@@ -818,7 +824,7 @@ class CoordinatorDaemon:
             lines.extend(
                 [
                     "你是 `ra-task-pipeline` 的**保底调度大脑（Fallback Manager Agent）**，仅因常规自动化协调脚本遇到无法自动裁决的异常/冲突才被 Sidecar 按需拉起。",
-                    f"请先用 `read_file` 阅读运行手册：`{MANAGER_RUNBOOK_PATH}`，再运行 `py -3 \"{RA_COORD_PATH}\" board --json` 获取全局现场。",
+                    f"请先用 `read_file` 阅读运行手册：`{MANAGER_RUNBOOK_PATH}`，再运行 `{python_cli_prefix()} \"{RA_COORD_PATH}\" board --json` 获取全局现场。",
                     "",
                     "### 本次触发拉起的异常事件",
                 ]

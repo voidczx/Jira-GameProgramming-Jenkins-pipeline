@@ -9,13 +9,17 @@ description: Interactive deployment runbook for installing, upgrading, or troubl
 
 ---
 
-## 第 1 步：只读环境探测（0 副作用）
+## 第 1 步：确认 Python 运行时并做只读环境探测（0 副作用）
 
-在仓库根目录运行：
+先通过引导脚本解析合规 Python 3.10+（若本机未装或版本不符会自动拉取严格隔离的私有 Python 3.12 到 `%LOCALAPPDATA%\ra-task-pipeline\python\`，绝不修改 `PATH` / 注册表 / 本机其他 Python），再运行只读探测：
 
 ```powershell
-py -3 install.py probe --json
+$pyInfo = (powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ensure_python.ps1) -split ";", 2
+$PY = $pyInfo[1]
+& $PY install.py probe --json
 ```
+
+> 若 `pyInfo[0] == "ISOLATED"`，向同事明确说明已自动启用私有隔离 Python（不污染系统环境），且后续所有 `install.py` 命令继续用 `& $PY` 执行（安装器会自动将 Skills、Sidecar、Hook、监控台全部绑定到此私有运行时）。
 
 向同事简明汇报探测结果并确认 3 个选项：
 1. **目标 Agent**：从 `agents.detected` 确认要装到哪几个环境（内置预设：`agy` / `codex`；其他支持 Skills 的 Agent 可配合 `--agent <name> --skills-dir "<目录>"` 安装）。

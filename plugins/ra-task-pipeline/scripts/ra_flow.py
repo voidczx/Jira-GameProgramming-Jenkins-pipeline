@@ -36,6 +36,7 @@ from common import (  # noqa: E402
     load_plugin_config,
     now_human,
     now_iso,
+    python_cli_prefix,
 )
 import feishu_notify  # noqa: E402
 from store import CoordinatorStore  # noqa: E402
@@ -238,6 +239,7 @@ def _send_feishu(
 
 def _script_vars() -> Dict[str, str]:
     return {
+        "PY": python_cli_prefix(),
         "FLOW": str(SCRIPT_DIR / "ra_flow.py"),
         "WS": str(SCRIPT_DIR / "task_workspace.py"),
         "COORD": str(SCRIPT_DIR / "ra_coord.py"),
@@ -393,7 +395,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         active_leases = _find_active_leases(store, task_id, conv_id)
         if active_leases and not getattr(args, "auto_release_lease", False):
             rel_cmds = [
-                f"py -3 \"{sv['COORD']}\" release --lease-id \"{l['lease_id']}\" --note \"验证完成，PIE 已停止\""
+                f"{sv['PY']} \"{sv['COORD']}\" release --lease-id \"{l['lease_id']}\" --note \"验证完成，PIE 已停止\""
                 for l in active_leases
             ]
             lease_summary = ", ".join(f"{l['lease_id']}({l['resource_mode']})" for l in active_leases)
@@ -489,7 +491,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "3) 定位根因/方案确认后执行下一步 `ra_flow.py checkpoint --code ROOT_CAUSE_CONFIRMED`。"
         )
         next_commands = [
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code ROOT_CAUSE_CONFIRMED --summary \"<根因与改动思路>\""
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code ROOT_CAUSE_CONFIRMED --summary \"<根因与改动思路>\""
         ]
 
     elif code == "ROOT_CAUSE_CONFIRMED":
@@ -513,8 +515,8 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "4) 修改完成后报 `--code FIX_APPLIED`，或若直接进验证则报 `--code VERIFY_STARTED`。"
         )
         next_commands = [
-            f"py -3 \"{sv['COORD']}\" declare-files --task-id \"{task_id}\" --intent edit --file \"<rel_path>\"",
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code FIX_APPLIED --summary \"<改动简述>\"",
+            f"{sv['PY']} \"{sv['COORD']}\" declare-files --task-id \"{task_id}\" --intent edit --file \"<rel_path>\"",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code FIX_APPLIED --summary \"<改动简述>\"",
         ]
 
     elif code == "FIX_APPLIED":
@@ -545,8 +547,8 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "3) 取得租约开始验证时上报 `--code VERIFY_STARTED`。"
         )
         next_commands = [
-            f"py -3 \"{sv['COORD']}\" acquire --task-id \"{task_id}\" --mode PIE_EXCLUSIVE --purpose \"修复后 PIE 复验\"",
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code VERIFY_STARTED --summary \"开始编译/单测/PIE复验\"",
+            f"{sv['PY']} \"{sv['COORD']}\" acquire --task-id \"{task_id}\" --mode PIE_EXCLUSIVE --purpose \"修复后 PIE 复验\"",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code VERIFY_STARTED --summary \"开始编译/单测/PIE复验\"",
         ]
 
     elif code == "VERIFY_STARTED":
@@ -576,8 +578,8 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             + "3) 调用 `ra_coord.py release` 释放租约后，上报 `--code VERIFY_PASSED`。"
         )
         next_commands = [
-            f"py -3 \"{sv['COORD']}\" release --task-id \"{task_id}\" --note \"验证完成，PIE 已停止\"",
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code VERIFY_PASSED --summary \"<验收结论与修改文件数>\"",
+            f"{sv['PY']} \"{sv['COORD']}\" release --task-id \"{task_id}\" --note \"验证完成，PIE 已停止\"",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code VERIFY_PASSED --summary \"<验收结论与修改文件数>\"",
         ]
 
     elif code == "VERIFY_PASSED":
@@ -611,7 +613,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             "3) **立即暂停等待用户明确确认**（严禁未确认直接 `svn commit`）。提交成功后上报 `--code SVN_COMMITTED --rev <REV>`。"
         )
         next_commands = [
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code SVN_COMMITTED --rev <REV> --paths-file \"<paths_file>\" --summary \"<commit_msg>\""
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code SVN_COMMITTED --rev <REV> --paths-file \"<paths_file>\" --summary \"<commit_msg>\""
         ]
 
     elif code in ("NEEDS_DECISION", "BLOCKED"):
@@ -667,7 +669,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             actions_taken.append(f"recorded_svn:r{rev}")
 
         allow_rebuild = bool(getattr(args, "allow_auto_rebuild", False))
-        jwk_cmd = f"py -3 \"{sv['JWK']}\" --task-dir \"{task_dir}\" --svn-rev {rev}"
+        jwk_cmd = f"{sv['PY']} \"{sv['JWK']}\" --task-dir \"{task_dir}\" --svn-rev {rev}"
         if allow_rebuild:
             jwk_cmd += " --allow-auto-rebuild"
 
@@ -687,7 +689,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         next_commands = [
             jwk_cmd,
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code BUILD_PASSED --summary \"RA/Editor 打板通过\"",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code BUILD_PASSED --summary \"RA/Editor 打板通过\"",
         ]
 
     elif code == "BUILD_PASSED":
@@ -714,7 +716,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         }
         must_stop_for_user = True
         jira_preflight_cmd = (
-            f"py -3 \"{sv['JIRA_CLI']}\" request get /issue/{jira_key} -p expand=names,editmeta,transitions,transitions.fields"
+            f"{sv['PY']} \"{sv['JIRA_CLI']}\" request get /issue/{jira_key} -p expand=names,editmeta,transitions,transitions.fields"
         )
         non_tech_policy = bool(cfg.get("jira_non_technical_comment_policy", True))
         comment_style = (
@@ -734,7 +736,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         next_commands = [
             jira_preflight_cmd,
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code JIRA_CLOSED --jira-status \"<回读最终状态>\" --summary \"<流转备注>\"",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code JIRA_CLOSED --jira-status \"<回读最终状态>\" --summary \"<流转备注>\"",
         ]
 
     elif code == "BUILD_FAILED":
@@ -803,9 +805,9 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             + archive_hint
         )
         next_commands = [
-            f"py -3 \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --dry-run",
-            f"py -3 \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --confirm",
-            f"py -3 \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code CLOSEOUT_DONE --summary \"已完成归档与清理\"",
+            f"{sv['PY']} \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --dry-run",
+            f"{sv['PY']} \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --confirm",
+            f"{sv['PY']} \"{sv['FLOW']}\" checkpoint --task-dir \"{task_dir}\" --code CLOSEOUT_DONE --summary \"已完成归档与清理\"",
         ]
 
     elif code == "CLOSEOUT_DONE":
@@ -825,7 +827,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         can_archive = is_agy_target or bridge.supports("archive_session")
         archive_cmd = (
-            f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"任务完成并经用户确认归档\""
+            f"{sv['PY']} \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"任务完成并经用户确认归档\""
         )
         if can_archive:
             next_instruction = (
@@ -864,7 +866,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         can_archive = is_agy_target or bridge.supports("archive_session")
         archive_cmd = (
-            f"py -3 \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"用户声明任务终止并确认归档\""
+            f"{sv['PY']} \"{sv['COORD']}\" archive-session --task-id \"{task_id}\" --reason \"用户声明任务终止并确认归档\""
         )
         next_instruction = (
             "1) 确认已停掉本任务自启 PIE 与仍在运行的后台任务（如 `jenkins_watch.py`、`schedule` 定时器）；\n"
@@ -877,7 +879,7 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         next_commands = []
         if task_dir.exists():
-            next_commands.append(f"py -3 \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --dry-run")
+            next_commands.append(f"{sv['PY']} \"{sv['WS']}\" cleanup --task-dir \"{task_dir}\" --dry-run")
         if can_archive:
             next_commands.append(archive_cmd)
 

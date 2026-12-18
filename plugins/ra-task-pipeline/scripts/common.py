@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import urllib.parse
@@ -90,6 +91,69 @@ def configure_utf8_stdio() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+ISOLATED_PYTHON_MARKER = ".ra-isolated-python.json"
+
+
+def resolve_console_python_exe(py_exe: Optional[str] = None) -> str:
+    """Return console python.exe even when invoked under pythonw.exe on Windows."""
+    cur = Path(py_exe) if py_exe else Path(sys.executable)
+    if os.name == "nt" and cur.name.lower() == "pythonw.exe":
+        cand = cur.with_name("python.exe")
+        if cand.is_file():
+            return str(cand)
+    return str(cur)
+
+
+def read_isolated_python_info(py_exe: Optional[str] = None) -> Dict[str, Any]:
+    """Inspect whether `py_exe` (default: current interpreter) is the pipeline's private isolated runtime."""
+    exe = resolve_console_python_exe(py_exe)
+    exe_p = Path(exe)
+    marker = exe_p.parent / ISOLATED_PYTHON_MARKER
+    meta: Dict[str, Any] = {}
+    isolated = False
+    if marker.is_file():
+        try:
+            loaded = json.loads(marker.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict) and loaded.get("isolated", True):
+                meta = loaded
+                isolated = True
+        except Exception:
+            isolated = True
+    return {
+        "isolated": isolated,
+        "executable": exe,
+        "dir": str(exe_p.parent),
+        "marker": str(marker),
+        "meta": meta,
+    }
+
+
+def is_isolated_python(py_exe: Optional[str] = None) -> bool:
+    return bool(read_isolated_python_info(py_exe).get("isolated"))
+
+
+def python_cli_prefix(py_exe: Optional[str] = None, *, prefer_env_var: bool = False) -> str:
+    """Return a PowerShell-safe Python command prefix for generated commands & Skill docs.
+
+    - Normal system Python with `py` launcher on PATH: returns `py -3` (clean & unchanged).
+    - Private isolated runtime (or system Python without `py.exe`): returns `& "<python.exe>"`
+      (or `& "$env:LOCALAPPDATA\\..."` when `prefer_env_var=True`).
+    """
+    exe = resolve_console_python_exe(py_exe)
+    iso = is_isolated_python(exe)
+    if iso or (os.name == "nt" and not shutil.which("py")):
+        if prefer_env_var and os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app:
+                norm_local = os.path.normcase(os.path.normpath(local_app)).rstrip("\\/")
+                norm_exe = os.path.normcase(os.path.normpath(exe))
+                if norm_exe.startswith(norm_local + "\\"):
+                    rel = os.path.normpath(exe)[len(os.path.normpath(local_app).rstrip("\\/")) :]
+                    return f'& "$env:LOCALAPPDATA{rel}"'
+        return f'& "{exe}"'
+    return "py -3"
 
 
 def now_iso() -> str:

@@ -13,6 +13,7 @@
 **安装器**与**日常看门狗监控台**为彻底分离的两个独立入口，均自动使用系统预装 Edge/Chrome 的 **`--app` 独立桌面窗 + 临时隔离 `--user-data-dir`**（零浏览器历史污染，双击走 `pythonw.exe` 无残留黑框，关闭窗口自动停服并清理临时目录）：
 
 1. **安装 / 升级 / 卸载 / 体检向导**：双击仓库根目录的 **`install_gui.bat`**（或运行 `py -3 gui.py` / `py -3 install.py gui`）
+   - **免手装 Python（零外溢私有隔离兜底）**：`install_gui.bat` 启动前会自动探测本机 Python 3.10+（及内置 `sqlite3`）；若同事本机未装 Python 或版本不符，会自动拉取官方绿色版 Python 3.12.10（约 11 MB，SHA-256 校验）解压至 `%LOCALAPPDATA%\ra-task-pipeline\python\` 并**仅限本流水线使用**（绝不修改 `PATH`、绝不写注册表、绝不覆盖或影响本机其他 Python），同时在安装向导顶部显示明确提示，后续 Sidecar / Hook / Skills / 监控台全链路自动绑定到此私有运行时；
    - 自动探测本机环境与 `Binaries\Win64\` 最新 UE 构建方式；
    - 选中 **AGY** 时动态展开可选的 `feishu-bridge` 飞书 Bot 远程控制配置（含活跃长连接冲突预警）；
    - 选中 **Codex** 时自动展开 Standalone 独立守护进程、专属 `agent_bridges\codex.py` 桥接骨架与“创建桌面监控快捷方式”选项；
@@ -65,7 +66,8 @@ py -3 install.py update --agent agy    # 或 codex；保留所有本机 config.j
 
 | 路径 | 职责 |
 | --- | --- |
-| `install_gui.bat` / `gui.py` | 零依赖独立安装器 WebGUI（无黑框 `--app` 窗口，零历史污染）：安装/升级/卸载向导 + 环境体检 |
+| `install_gui.bat` / `gui.py` | 零依赖独立安装器 WebGUI（启动前经 `scripts/ensure_python.ps1` 自动探测/按需拉取零外溢私有 Python 3.12；无黑框 `--app` 窗口，零历史污染） |
+| `scripts/ensure_python.ps1` | Windows 原生 PowerShell 引导器：探测合规 Python 3.10+ + `sqlite3`，不符时自动拉取 SHA-256 校验的私有隔离 Python 3.12（支持 `RA_PYTHON_LOCAL_ZIP` 离线包，绝不改 PATH/注册表） |
 | `monitor_gui.bat` | 零依赖独立看门狗监控面板入口（直连 `coord_dashboard.py`，安装后也可直接双击安装目录 `monitor.bat` 或桌面快捷方式） |
 | `doctor.bat` | 一键命令行环境体检入口（默认执行 `install.py doctor --live`） |
 | `install.py` | 跨 Agent 幂等安装/升级/环境探测/健康体检/卸载 CLI（零第三方依赖；支持 `install.py gui` / `install.py monitor` / `--desktop-shortcut`） |

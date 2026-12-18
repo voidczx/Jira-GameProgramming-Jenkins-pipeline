@@ -48,7 +48,10 @@ from common import (  # noqa: E402
     discover_agy_project_id,
     discover_workspace_jenkins_url,
     discover_workspace_jira_transport,
+    is_isolated_python,
     normalize_service_homepage,
+    python_cli_prefix,
+    read_isolated_python_info,
 )
 
 ALL_PIPELINE_SKILLS = (
@@ -422,14 +425,19 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
 
     desktop_lnk = _resolve_desktop_dir(home, explicit_home=explicit_home) / DESKTOP_MONITOR_SHORTCUT_NAME
 
+    py_exe = _console_python_exe()
+    py_iso_info = read_isolated_python_info(py_exe)
+    py_md_cli = python_cli_prefix(py_exe, prefer_env_var=True)
+
     agy_eff_proj = str(agy_pipe_cfg.get("project_root") or proj_root_str)
     agy_pipeline_diff = _compute_sync_diff(
         SRC_PIPELINE,
         agy_pipeline_dir,
-        exclude_rel={"config.json", "agent_bridge.py", "sidecars/coordinator/sidecar.json"},
+        exclude_rel={"config.json", "agent_bridge.py", "hooks.json", "sidecars/coordinator/sidecar.json"},
         adapt_md_core_root=agy_pipeline_dir,
         adapt_md_project_root=agy_eff_proj,
         agent_name="agy",
+        python_cli=py_md_cli,
     )
     agy_bridge_diff = _compute_sync_diff(
         SRC_BRIDGE,
@@ -438,6 +446,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
         adapt_md_core_root=agy_bridge_dir,
         adapt_md_project_root=agy_eff_proj,
         agent_name="agy",
+        python_cli=py_md_cli,
     )
 
     sa_eff_proj = str(sa_cfg.get("project_root") or proj_root_str)
@@ -454,6 +463,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
         adapt_md_core_root=standalone_core_dir,
         adapt_md_project_root=sa_eff_proj,
         agent_name="standalone",
+        python_cli=py_md_cli,
     )
 
     def _non_agy_agent_diff(agent_name: str, skills_root: Path) -> Dict[str, Any]:
@@ -473,6 +483,7 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
                 adapt_md_core_root=standalone_core_dir,
                 adapt_md_project_root=sa_eff_proj,
                 agent_name=agent_name,
+                python_cli=py_md_cli,
             )
             added.extend(f"skills/{sname}/{x}" for x in sd["added"])
             modified.extend(f"skills/{sname}/{x}" for x in sd["modified"])
@@ -518,9 +529,15 @@ def _probe_environment(home: Path, project_root_arg: str = "", *, explicit_home:
     return {
         "ok": True,
         "python": {
-            "executable": _console_python_exe(),
+            "executable": py_exe,
             "version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
             "supported": sys.version_info >= (3, 10),
+            "sqlite_version": sqlite3.sqlite_version,
+            "sqlite_ok": True,
+            "isolated": bool(py_iso_info["isolated"]),
+            "isolated_dir": py_iso_info["dir"] if py_iso_info["isolated"] else "",
+            "isolated_meta": py_iso_info["meta"],
+            "cli_prefix": py_md_cli,
         },
         "tools": {
             "svn": shutil.which("svn") or "",
@@ -667,6 +684,7 @@ def _adapt_markdown_paths(
     project_root: str,
     agent_name: str = "agy",
     rel_posix: str = "",
+    python_cli: str = "py -3",
 ) -> str:
     default_agy_root = r"$env:USERPROFILE\.gemini\config\plugins\ra-task-pipeline"
     core_str = str(core_root).replace(str(Path.home()), "$env:USERPROFILE")
@@ -681,8 +699,8 @@ def _adapt_markdown_paths(
         text = text.replace(r"C:\Zero", norm_proj)
 
     # Keep unified full workflow for all Agents; inject per-Agent Session Bridge self-bootstrap guidance for non-AGY installs
+    rel_low = rel_posix.replace("\\", "/").lower()
     if agent_name != "agy":
-        rel_low = rel_posix.replace("\\", "/").lower()
         is_named_agent = agent_name not in ("", "standalone", "default")
         bridge_rel = f"agent_bridges\\{agent_name}.py" if is_named_agent else "agent_bridges\\<agent>.py"
         bridge_full = f"{core_str}\\{bridge_rel}"
@@ -712,6 +730,18 @@ def _adapt_markdown_paths(
                 lambda _m: coord_repl,
                 text,
             )
+
+    # When running on isolated private Python (or system Python without `py.exe`), rewrite `py -3 ` invocations in all Markdown docs
+    eff_py = (python_cli or "py -3").strip()
+    if eff_py and eff_py != "py -3":
+        text = re.sub(r"\bpy -3 ", lambda _m: eff_py + " ", text)
+        text = text.replace("Windows 使用 `py -3`", f"Windows 使用流水线私有隔离 Python（`{eff_py}`）")
+        text = text.replace("Requires Python 3 (`py -3`)", f"Requires isolated pipeline Python (`{eff_py}`)")
+        if rel_low.endswith("ra-task-flow/skill.md") or (rel_low == "skill.md" and "manager-agent-runbook.md" in text):
+            iso_note = f"\n> **私有隔离 Python 运行时（严格不外溢）**：本机所有流水线脚本统一通过 `{eff_py}` 执行（请勿改用系统 `py -3` 或 `python`）。\n"
+            marker = "# ProjectRA / Zero 全链路研发交付流水线 (`ra-task-flow`)"
+            if marker in text:
+                text = text.replace(marker, marker + "\n" + iso_note, 1)
     return text
 
 
@@ -754,6 +784,7 @@ def _compute_sync_diff(
     adapt_md_core_root: Optional[Path] = None,
     adapt_md_project_root: str = "",
     agent_name: str = "agy",
+    python_cli: str = "py -3",
 ) -> Dict[str, Any]:
     """Compare repo source files against installed destination using identical exclusion/adaptation rules."""
     if not dst.is_dir():
@@ -780,6 +811,7 @@ def _compute_sync_diff(
                     project_root=adapt_md_project_root,
                     agent_name=agent_name,
                     rel_posix=rel,
+                    python_cli=python_cli,
                 ).replace("\r\n", "\n")
                 actual = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
                 if expected != actual:
@@ -811,6 +843,7 @@ def _sync_tree(
     adapt_md_core_root: Optional[Path] = None,
     adapt_md_project_root: str = "",
     agent_name: str = "agy",
+    python_cli: str = "py -3",
 ) -> int:
     count = 0
     for p in sorted(src.rglob("*")):
@@ -835,6 +868,7 @@ def _sync_tree(
                         project_root=adapt_md_project_root,
                         agent_name=agent_name,
                         rel_posix=rel,
+                        python_cli=python_cli,
                     )
                     target.write_text(adapted, encoding="utf-8", newline="\n")
                 else:
@@ -874,7 +908,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
         return 0
 
     print("=== RA Agent Toolkit Environment Probe ===")
-    print(f"Python       : {info['python']['version']} ({info['python']['executable']})")
+    py_tag = f" [ISOLATED: {info['python']['isolated_dir']}]" if info["python"].get("isolated") else ""
+    print(f"Python       : {info['python']['version']} (sqlite {info['python'].get('sqlite_version', '-')}) ({info['python']['executable']}){py_tag}")
     print(f"Project Root : {info['project']['root']} ({'FOUND Zero.uproject' if info['project']['found'] else 'NOT FOUND'})")
     print(f"  ARV Docs   : {'OK' if info['project']['has_arv_docs'] else 'MISSING (run svn update on Plugins/GameFeatures/AgentRuntimeVerification)'}")
     print(f"  EditorProbe: {'OK' if info['project']['has_editor_probe_script'] else 'MISSING'}")
@@ -932,6 +967,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     detected_build_cfg = detect_latest_ue_build_config(Path(proj_root))
     py_exe = _console_python_exe()
     pyw_exe = _windowless_python_exe()
+    py_is_isolated = is_isolated_python(py_exe)
+    py_md_cli = python_cli_prefix(py_exe, prefer_env_var=True)
+    hook_py_cmd = f'"{py_exe}"' if (py_is_isolated or (os.name == "nt" and not shutil.which("py"))) else "py -3"
     primary_monitor_bat: Optional[Path] = None
 
     # 1. Antigravity (AGY) install
@@ -941,11 +979,12 @@ def cmd_install(args: argparse.Namespace) -> int:
         copied = _sync_tree(
             SRC_PIPELINE,
             agy_pipe_dst,
-            exclude_rel={"config.json", "agent_bridge.py", "sidecars/coordinator/sidecar.json"},
+            exclude_rel={"config.json", "agent_bridge.py", "hooks.json", "sidecars/coordinator/sidecar.json"},
             dry_run=dry_run,
             adapt_md_core_root=agy_pipe_dst,
             adapt_md_project_root=proj_root,
             agent_name="agy",
+            python_cli=py_md_cli,
         )
         agy_has_cfg = (agy_pipe_dst / "config.json").is_file()
         pipe_overrides: Dict[str, Any] = {
@@ -984,6 +1023,12 @@ def cmd_install(args: argparse.Namespace) -> int:
             },
             dry_run=dry_run,
         )
+        _render_template(
+            SRC_PIPELINE / "hooks.json.tmpl",
+            agy_pipe_dst / "hooks.json",
+            {"HOOK_PYTHON_CMD": hook_py_cmd},
+            dry_run=dry_run,
+        )
         agy_monitor_bat = _write_monitor_bat(agy_pipe_dst, py_exe=py_exe, pyw_exe=pyw_exe, dry_run=dry_run)
         if primary_monitor_bat is None:
             primary_monitor_bat = agy_monitor_bat
@@ -994,6 +1039,8 @@ def cmd_install(args: argparse.Namespace) -> int:
                 "files_synced": copied,
                 "config_action": cfg_state,
                 "sidecar_rendered": True,
+                "hooks_rendered": True,
+                "python_isolated": py_is_isolated,
                 "monitor_shortcut": str(agy_monitor_bat),
             }
         )
@@ -1008,6 +1055,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                 dry_run=dry_run,
                 adapt_md_core_root=agy_bridge_dst,
                 adapt_md_project_root=proj_root,
+                python_cli=py_md_cli,
             )
             eff_bridge_profile = (
                 args.bridge_profile
@@ -1071,6 +1119,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             adapt_md_core_root=core_dst,
             adapt_md_project_root=proj_root,
             agent_name="standalone",
+            python_cli=py_md_cli,
         )
         # Scaffold independent per-Agent bridge files at <core_dst>/agent_bridges/<agent>.py (NEVER overwritten)
         scaffolded_bridges = [_scaffold_agent_bridge(core_dst, a, dry_run=dry_run) for a in non_agy]
@@ -1137,6 +1186,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                         adapt_md_core_root=core_dst,
                         adapt_md_project_root=proj_root,
                         agent_name=agent_name,
+                        python_cli=py_md_cli,
                     )
             actions.append(
                 {
@@ -1320,7 +1370,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         "actions": actions,
         "warnings": warnings,
         "next_steps": [
-            f'py -3 "{REPO_ROOT / "install.py"}" doctor --project-root "{proj_root}"'
+            f'{py_md_cli} "{REPO_ROOT / "install.py"}" doctor --project-root "{proj_root}"'
             + (f' --home "{home}"' if args.home else ""),
         ],
     }
@@ -1351,7 +1401,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     def _add(name: str, status: str, detail: str) -> None:
         checks.append({"check": name, "status": status, "detail": detail})
 
-    _add("python", "PASS" if probe["python"]["supported"] else "FAIL", f"{probe['python']['version']} ({probe['python']['executable']})")
+    py_mode_lbl = f"isolated: {probe['python']['isolated_dir']}" if probe["python"].get("isolated") else "system"
+    _add(
+        "python",
+        "PASS" if probe["python"]["supported"] else "FAIL",
+        f"{probe['python']['version']} | sqlite {probe['python'].get('sqlite_version', '-')} | {py_mode_lbl} ({probe['python']['executable']})",
+    )
     _add("svn", "PASS" if probe["tools"]["svn"] else "FAIL", probe["tools"]["svn"] or "svn not found in PATH")
     _add("project_root", "PASS" if probe["project"]["found"] else "WARN", probe["project"]["root"])
     _add(
@@ -1416,6 +1471,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if active_core == agy_pipe:
             sc_path = agy_pipe / "sidecars" / "coordinator" / "sidecar.json"
             _add("agy_coordinator_sidecar_json", "PASS" if sc_path.is_file() else "FAIL", str(sc_path))
+            hk_path = agy_pipe / "hooks.json"
+            _add("agy_pretooluse_hooks_json", "PASS" if hk_path.is_file() else "FAIL", str(hk_path))
 
         # Feishu check
         notify_on = bool(cfg.get("feishu_notify_enabled", True))
@@ -1460,6 +1517,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 _add("coordinator_daemon", "WARN", f"Could not inspect {db_path}: {ex}")
         else:
             _add("coordinator_daemon", "WARN", f"Coordinator DB not initialized yet ({db_path}); will auto-create on first use.")
+
+        # If BOTH AGY and Standalone are installed, also inspect the Standalone coordinator DB
+        if agy_pipe.is_dir() and standalone_core.is_dir():
+            sa_cfg = _read_json_safe(standalone_core / "config.json")
+            sa_db = Path(str(sa_cfg.get("coordinator_db_path") or (standalone_core / "data" / "coordinator.sqlite")))
+            if sa_db.is_file():
+                try:
+                    conn = sqlite3.connect(f"file:{sa_db}?mode=ro", uri=True, timeout=2.0)
+                    try:
+                        hb = dict(conn.execute("SELECT key, value FROM kv WHERE key IN ('daemon_heartbeat_at','daemon_pid','daemon_mode')").fetchall())
+                    finally:
+                        conn.close()
+                    hb_at = float(hb.get("daemon_heartbeat_at") or 0)
+                    age = int(time.time() - hb_at) if hb_at > 0 else -1
+                    alive = 0 <= age <= 60
+                    _add(
+                        "standalone_coordinator_daemon",
+                        "PASS" if alive else "WARN",
+                        f"{'ALIVE' if alive else 'OFFLINE'} (pid={hb.get('daemon_pid', '-')}, mode={hb.get('daemon_mode', 'standalone')}, hb_age={age}s)",
+                    )
+                except Exception as ex:
+                    _add("standalone_coordinator_daemon", "WARN", f"Could not inspect {sa_db}: {ex}")
+            else:
+                _add("standalone_coordinator_daemon", "WARN", f"Standalone DB not initialized yet ({sa_db}); will auto-create on first use.")
 
         if args.live:
             py_exe = _console_python_exe()
@@ -1568,13 +1649,23 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             if confirm:
                 desktop_lnk.unlink(missing_ok=True)
 
+    un_hint = "" if confirm else "Pass --confirm to execute removal."
+    iso_info = read_isolated_python_info(_console_python_exe())
+    if confirm and iso_info["isolated"]:
+        agy_left = (home / ".gemini" / "config" / "plugins" / "ra-task-pipeline").is_dir()
+        sa_left = (home / ".ra-task-pipeline").is_dir()
+        if not agy_left and not sa_left:
+            un_hint = (
+                f"流水线私有隔离 Python 保留在 {iso_info['dir']}（因当前卸载进程正由其运行，未强删）；"
+                f"如需彻底清除，关闭窗口后直接删除该目录即可（未修改任何 PATH 或注册表）。"
+            )
     print(
         json.dumps(
             {
                 "ok": True,
                 "mode": "applied" if confirm else "dry_run",
                 "targets": removed,
-                "hint": "" if confirm else "Pass --confirm to execute removal.",
+                "hint": un_hint,
             },
             ensure_ascii=False,
             indent=2,

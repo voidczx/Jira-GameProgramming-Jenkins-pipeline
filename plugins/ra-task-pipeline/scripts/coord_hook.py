@@ -24,7 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from common import DEFAULT_COORDINATOR_DB, load_plugin_config  # noqa: E402
+from common import DEFAULT_COORDINATOR_DB, load_plugin_config, python_cli_prefix  # noqa: E402
 
 PURE_PROBE_LEAF_COMPACT = (
     "unrealmcpstatus",
@@ -459,16 +459,17 @@ def evaluate_hook(
                 summary=f"Unmanaged session {conv_id[:8] or '?'} attempted {occ_kind} ({target_desc[:120]}) during active pipeline tasks {active_task_ids}",
                 payload=ev_payload,
             )
+            py_cmd = python_cli_prefix()
             if coord_mode == "standalone":
                 coord_tail = (
-                    f"已记录并发冲突事件（Standalone 模式无保底大脑自动调度，可运行 `py -3 \"{coord_cli}\" board` 查看占用并在协调后重试）。"
-                    f"请先运行 `py -3 \"{coord_cli}\" register --task-id \"<slug>\" --phase VERIFY_AND_EXEC` "
+                    f"已记录并发冲突事件（Standalone 模式无保底大脑自动调度，可运行 `{py_cmd} \"{coord_cli}\" board` 查看占用并在协调后重试）。"
+                    f"请先运行 `{py_cmd} \"{coord_cli}\" register --task-id \"<slug>\" --phase VERIFY_AND_EXEC` "
                     f"接入流水线调度（声明拟改文件 / 申请租约排队）。"
                 )
             else:
                 coord_tail = (
                     f"已自动通知保底调度大脑调研协调。"
-                    f"请先运行 `py -3 \"{coord_cli}\" register --task-id \"<slug>\" --phase VERIFY_AND_EXEC` "
+                    f"请先运行 `{py_cmd} \"{coord_cli}\" register --task-id \"<slug>\" --phase VERIFY_AND_EXEC` "
                     f"接入流水线调度（声明拟改文件 / 申请租约排队），或等待保底大脑指示后再继续。"
                 )
             return {
@@ -569,7 +570,7 @@ def evaluate_hook(
                     "decision": "deny",
                     "reason": (
                         f"RA Coordinator Guard: 执行 PIE/写入类 ue-mcp (`{target}`) 前必须持有 `PIE_EXCLUSIVE` 租约。"
-                        f"请先运行 `py -3 $COORD acquire --task-id \"{task_id}\" --mode PIE_EXCLUSIVE --purpose \"{target}\"`。"
+                        f"请先运行 `{python_cli_prefix()} $COORD acquire --task-id \"{task_id}\" --mode PIE_EXCLUSIVE --purpose \"{target}\"`。"
                     ),
                 }
             return {"decision": "allow"}
@@ -581,7 +582,7 @@ def evaluate_hook(
                 "reason": (
                     f"RA Coordinator Guard: 任务 `{h['task_id']}` 正持有 `{h['resource_mode']}` 独占租约，"
                     f"暂不可并发调用 `ue-mcp/{target}`。请先运行 "
-                    f"`py -3 $COORD acquire --task-id \"{task_id}\" --mode READ_ONLY_MCP --purpose \"{target}\"` 排队等待。"
+                    f"`{python_cli_prefix()} $COORD acquire --task-id \"{task_id}\" --mode READ_ONLY_MCP --purpose \"{target}\"` 排队等待。"
                 ),
             }
         return {"decision": "allow"}
@@ -610,7 +611,7 @@ def evaluate_hook(
                     "reason": (
                         "RA Coordinator Guard: 关闭 UnrealEditor 或执行 ZeroEditor C++ 构建前必须持有 "
                         "`EXCLUSIVE_SHUTDOWN_BUILD` 租约（自动核验无用户交互式编辑器）。请先运行 "
-                        f"`py -3 $COORD acquire --task-id \"{task_id}\" --mode EXCLUSIVE_SHUTDOWN_BUILD --purpose \"build/restart\"`。"
+                        f"`{python_cli_prefix()} $COORD acquire --task-id \"{task_id}\" --mode EXCLUSIVE_SHUTDOWN_BUILD --purpose \"build/restart\"`。"
                     ),
                 }
 

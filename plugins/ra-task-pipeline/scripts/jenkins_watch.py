@@ -51,6 +51,7 @@ from common import (  # noqa: E402
     load_plugin_config,
     now_human,
     now_iso,
+    python_cli_prefix,
     read_json,
     sanitize_slug,
 )
@@ -736,7 +737,7 @@ def watch_single_job(
         dry_run_args = build_rebuild_args(job, str(latest_num), rebuild_overrides, dry_run=True)
         dry_run_preview = run_jenkins_json(jenkins_cli, folder, dry_run_args)
         ov_cli = " ".join(f"--override {ov}" for ov in rebuild_overrides)
-        rec_cmd = f"py -3 \"{jenkins_cli}\" --folder {folder} rebuild {job} {latest_num} {ov_cli}".strip()
+        rec_cmd = f"{python_cli_prefix()} \"{jenkins_cli}\" --folder {folder} rebuild {job} {latest_num} {ov_cli}".strip()
 
         can_auto_trigger = (
             allow_auto_rebuild
