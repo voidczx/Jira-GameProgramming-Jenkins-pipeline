@@ -26,7 +26,7 @@ compatibility: >-
 1. **编排不重复实现**：Jira 读写/附件、飞书导出、PIE 验证、SVN 提交、Jenkins 诊断均委派对应领域 Skill，严格遵守其二次确认与安全红线。
 2. **节点只报状态码，流程/门禁/通知收口给 `ra_flow.py`**：
    - 阶段推进、双账本同步（`_pipeline/state.json` + `TIMELINE.md` + `coordinator.sqlite`）、阻塞/待决策自动释锁与飞书分级通知，**统一由 `py -3 $FLOW checkpoint --task-dir "<task_dir>" --code <CODE>` 完成**；
-   - 执行会话**不再手动调用 `feishu_notify.py` 或双写 `set-phase`**，只需在每个节点上报对应 `--code` 并**严格遵循脚本返回的 `next_instruction`**（若 `must_stop_for_user == true`，必须立即暂停等待用户回复）。
+   - 执行会话**不再手动调用 `feishu_notify.py` 或双写 `set-phase`**，只需在每个节点上报对应 `--code` 并**严格遵循脚本返回的 `next_instruction`**（若 `must_stop_for_user == true`，必须立即暂停等待用户回复）；**严禁自行静默/跳过飞书通知**（即便本次是任务流演练/测试，只要用户未明确要求静音，就按本机 `config.json` 的 `feishu_notify_enabled` 正常推送）。
 3. **跨会话协作走协调脚本**：改文件前用 `$COORD declare-files` 声明，使用 Editor/PIE 前用 `$COORD acquire`/`release` 租还三级租约；`PreToolUse` Hook 与 Coordinator Sidecar 提供硬护栏与防卡死监督。
 4. **根因优先，不绕路（硬红线）**：在不改 UE 引擎源码（按本机 `config.json` 中 `engine_root` 或项目外部引擎目录界定）的前提下于根因层干净正确修复；项目侧 C++（`Source/`、`Plugins/`）构建与 Editor/PIE 排队**不得作为修改成本考量**，严禁为避免延长流程而转向更绕的纯脚本/蓝图补丁；若根因确实位于引擎源码内，必须上报 `NEEDS_DECISION` 呈报利弊请用户拍板。
 5. **绝不提前清理、绝不污染 SVN、解绑后二次确认归档**：`.BugFix/` 与 `.RuntimeVerification/` 严禁提交 SVN；仅在用户验收流转 Jira、明确口头告知完成或声明任务终止后执行白名单清理与 Sidecar 解绑（`CLOSEOUT_DONE` / `TASK_ABORTED`），并经用户二次确认通过 `$COORD archive-session` 归档执行会话（严禁声称“AGY cli 不支持归档”，严禁调用删除会话接口）。

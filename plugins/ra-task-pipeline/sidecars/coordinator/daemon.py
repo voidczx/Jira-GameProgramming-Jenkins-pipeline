@@ -1014,11 +1014,22 @@ class CoordinatorDaemon:
         else:
             title = f"{len(matched)} 项任务状态更新"
 
+        default_bridge_db = (
+            Path.home() / ".gemini" / "antigravity" / "sidecar_data" / "feishu-bridge" / "bridge" / "data" / "bridge.sqlite"
+        )
+        bridge_db_path = Path(str(self.cfg.get("bridge_db_path") or default_bridge_db))
+        has_bridge = (not self.is_standalone()) and bridge_db_path.is_file()
         footer_cid = cids[0] if len(cids) == 1 else ""
         if len(cids) > 1:
-            lines.append("\n> 发 `/coord` 查看完整调度看板，或发 `/use <会话短ID>` 接入对应会话。")
+            if has_bridge:
+                lines.append("\n> 发 `/coord` 查看完整调度看板，或发 `/use <会话短ID>` 接入对应会话。")
+            else:
+                lines.append("\n> 可打开本机独立看门狗看板 (`monitor.bat`) 查看完整调度状态。")
         elif not footer_cid:
-            lines.append("\n> 发 `/coord` 查看完整调度看板。")
+            if has_bridge:
+                lines.append("\n> 发 `/coord` 查看完整调度看板。")
+            else:
+                lines.append("\n> 可打开本机独立看门狗看板 (`monitor.bat`) 查看完整调度状态。")
 
         body = "\n".join(lines)
         dedup_key = f"coord:events:{events[0]['event_id']}-{max_seen_id}"

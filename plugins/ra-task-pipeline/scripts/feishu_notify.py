@@ -544,8 +544,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
     profile = (args.profile if args.profile else str(cfg.get("feishu_profile") or "")).strip()
+    is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
     bridge_db = Path(args.bridge_db or cfg.get("bridge_db_path") or DEFAULT_BRIDGE_DB)
-    has_bridge = bridge_db.is_file()
+    has_bridge = is_agy_mode and bridge_db.is_file()
     coord_db = Path(cfg.get("coordinator_db_path") or DEFAULT_COORDINATOR_DB)
 
     task_dir: Optional[Path] = Path(args.task_dir) if args.task_dir else None
@@ -560,6 +561,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.conv_id
         or (task_state.get("conversation_id") if task_state else "")
         or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        or os.environ.get("CLAUDE_SESSION_ID", "")
+        or os.environ.get("CODEX_SESSION_ID", "")
+        or os.environ.get("RA_SESSION_ID", "")
         or ""
     ).strip()
     if task_dir is None and conv_id:
@@ -590,8 +594,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             return 0
 
-    # 2. Bridge watch dedup check (for interactive cards already relayed by feishu-bridge)
-    watched = is_conversation_watched_by_bridge(conv_id, bridge_db)
+    # 2. Bridge watch dedup check (AGY + feishu-bridge only; standalone/non-AGY never touches bridge.sqlite)
+    watched = has_bridge and is_conversation_watched_by_bridge(conv_id, bridge_db)
     if args.skip_if_watched and watched and not args.force:
         print(
             json.dumps(
@@ -689,7 +693,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"ok": False, "error": str(ex)}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 1
 
-    routes_recorded = record_bridge_msg_routes(bridge_db, msg_ids, conv_id)
+    routes_recorded = record_bridge_msg_routes(bridge_db, msg_ids, conv_id) if has_bridge else 0
 
     if task_state is not None and state_file is not None:
         if dedup_key:

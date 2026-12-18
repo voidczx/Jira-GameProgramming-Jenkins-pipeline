@@ -199,7 +199,8 @@ def _send_feishu(
         argv.append("--skip-if-watched")
     if getattr(args, "config", ""):
         argv.extend(["--config", str(args.config)])
-    bridge_db = getattr(args, "bridge_db", "") or str(cfg.get("bridge_db_path") or DEFAULT_BRIDGE_DB)
+    is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+    bridge_db = getattr(args, "bridge_db", "") or (str(cfg.get("bridge_db_path") or DEFAULT_BRIDGE_DB) if is_agy_mode else "")
     if bridge_db:
         argv.extend(["--bridge-db", bridge_db])
     if getattr(args, "owner_open_id", ""):
@@ -675,13 +676,15 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         svn_rev = (st.get("svn") or {}).get("revision")
         rev_tag = f"（r{svn_rev}）" if svn_rev else ""
         eff_summary = summary or f"Jenkins RA/Editor 打板校验完成{rev_tag}，待用户验收与审核 Jira 流转草案"
+        is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
+        close_tail = "清理临时工作区及归档会话。" if is_agy_mode else "清理临时工作区。"
         notify_spec = {
             "level": "MILESTONE",
             "title": f"{jira_key} 打板通过{rev_tag}，待验收流转",
             "body": (
                 f"{eff_summary}\n\n"
                 f"- 交付详情：`{task_dir / '_pipeline' / 'DELIVERY.md'}`\n"
-                "- 请查看会话中预填的 Jira 流转原因与评论草案，验收后回复确认即可执行流转、清理临时工作区及归档会话。"
+                f"- 请查看会话中预填的 Jira 流转原因与评论草案，验收后回复确认即可执行流转并{close_tail}"
             ),
             "dedup_key": f"flow:{task_id}:BUILD_PASSED:r{svn_rev or seq}",
             "skip_if_watched": False,
@@ -690,7 +693,6 @@ def cmd_checkpoint(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         jira_preflight_cmd = (
             f"py -3 \"{sv['JIRA_CLI']}\" request get /issue/{jira_key} -p expand=names,editmeta,transitions,transitions.fields"
         )
-        is_agy_mode = str(cfg.get("coordinator_mode") or "agy").strip().lower() == "agy"
         non_tech_policy = bool(cfg.get("jira_non_technical_comment_policy", True))
         comment_style = (
             "起草**不含代码/文件路径/类名/技术专业用语**的业务向评论（问题原因 + 修复方案 + 可选建议验证点）"
@@ -992,7 +994,9 @@ def build_parser() -> argparse.ArgumentParser:
         pc.add_argument("--keep-editor", action="store_true", help="Do not auto-close idle agent-owned Editors on CLOSEOUT_DONE")
         pc.add_argument("--expect-ask-question", action="store_true", help="Pass --skip-if-watched when Worker immediately follows with ask_question")
         pc.add_argument("--conv-id", default="")
-        pc.add_argument("--no-notify", action="store_true", help="Skip Feishu push while still syncing ledgers")
+        # Test-harness only: agents MUST NOT pass --no-notify unless the user explicitly asks to mute Feishu;
+        # whether Feishu notifications are enabled is controlled by config.json `feishu_notify_enabled`.
+        pc.add_argument("--no-notify", action="store_true", help=argparse.SUPPRESS)
         pc.add_argument("--dry-run", action="store_true", help="Validate gates & preview Feishu/next_instruction without mutating state")
         pc.set_defaults(func=cmd_checkpoint)
 
